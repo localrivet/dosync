@@ -173,6 +173,11 @@ func checkContainerHealth(serviceName string, projectName string) (bool, string,
 		lastErr = err
 	}
 
+	// A service with the swap label has no fixed name: its container number goes up with every version.
+	if found, healthy, status := swapDependency(serviceName, projectName); found {
+		return healthy, status, nil
+	}
+
 	return false, "", fmt.Errorf("could not find container for service %s (tried: %v): %w",
 		serviceName, containerNames, lastErr)
 }

@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"dosync/internal/config"
 	"dosync/internal/registry"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -149,46 +148,36 @@ func (s ServiceLabels) HasSkipLabel() bool {
 
 // ShouldSwap returns true if the service has the label dosync.swap=true
 func (s ServiceLabels) ShouldSwap() bool {
-	return s[replica.SwapLabel] == "true"
+	return s[replica.SwapLabel] == "true" || s[replica.SwapLabel] == "\"true\""
 }
 
-// failedSwaps remembers, per service, the version that never became healthy. It is not started again every round;
-// a newer version, or a restart of DOSync, gets a new try.
-var failedSwaps = map[string]string{}
-
-func swapService(serviceName, tag, filePath string, verbose bool, envFilePath string, auth *replica.RegistryAuth) {
-	if failedSwaps[serviceName] == tag {
-		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was not healthy before, waiting for a newer version", serviceName, tag), true)
-		return
-	}
-	swapped, err := newSwap(serviceName, filePath, verbose, envFilePath, auth).Update(tag)
+func swapService(swap replica.Swap, tag string, verbose bool) {
+	swapped, err := swap.Update(tag)
 	switch {
-	case errors.Is(err, replica.ErrUnhealthy):
-		failedSwaps[serviceName] = tag
-		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was NOT deployed: %v", serviceName, tag, err), true)
 	case err != nil:
-		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was NOT deployed, trying again next round: %v", serviceName, tag, err), true)
+		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was NOT deployed: %v", swap.Service, tag, err), true)
 	case swapped:
 		removeUnusedDockerImages(verbose)
 	default:
-		logVerbose(verbose, fmt.Sprintf("Service %s is already running the latest tag: %s", serviceName, tag))
+		logVerbose(verbose, fmt.Sprintf("Service %s is already running the latest tag: %s", swap.Service, tag))
 	}
 }
 
-func newSwap(serviceName, filePath string, verbose bool, envFilePath string, auth *replica.RegistryAuth) replica.Swap {
+func newSwap(serviceName, filePath string, verbose bool, envFilePath string) replica.Swap {
 	return replica.Swap{
-		Service: serviceName, FilePath: filePath, EnvFilePath: envFilePath, Verbose: verbose, Auth: auth,
-		WriteTag: func(tag string) error { return updateComposeFileImageTag(filePath, serviceName, tag) },
+		Service: serviceName, FilePath: filePath, EnvFilePath: envFilePath, Verbose: verbose,
+		EditTag: func(file, tag string) error { return updateComposeFileImageTag(file, serviceName, tag) },
 	}
 }
 
-// swapRunning says whether a service with the swap label runs. Its containers have Compose's own names
-// (project-app-2), which isServiceRunning does not know. If Docker cannot say, the service is left alone.
-func swapRunning(serviceName string, service Service, filePath string, verbose bool) bool {
+// isRunning says whether a service runs. The containers of a service with the swap label have Compose's own names
+// (project-app-2), which isServiceRunning does not know, so Docker is asked by label. If it cannot say, the service
+// is left alone.
+func isRunning(serviceName string, service Service, runningContainers []string, filePath string, verbose bool) bool {
 	if !service.Labels.ShouldSwap() {
-		return false
+		return isServiceRunning(serviceName, runningContainers)
 	}
-	running, err := newSwap(serviceName, filePath, verbose, "", nil).Running()
+	running, err := newSwap(serviceName, filePath, verbose, "").Running()
 	if err != nil {
 		logVerbose(verbose, fmt.Sprintf("SWAP %s: %v", serviceName, err), true)
 		return true
@@ -275,6 +264,14 @@ func checkAndUpdateServices(filePath string, verbose bool, envFilePath string) {
 					logVerbose(verbose, fmt.Sprintf("SKIPPING service %s as configured in dosync.yaml (skip=true)", serviceName))
 					continue
 				}
+			}
+		}
+
+		// Clear up after an interrupted swap first, also when the registry cannot be reached.
+		if service.Labels.ShouldSwap() {
+			if err := newSwap(serviceName, filePath, verbose, envFilePath).Settle(); err != nil {
+				logVerbose(verbose, fmt.Sprintf("SWAP %s: nothing done this round: %v", serviceName, err), true)
+				continue
 			}
 		}
 
@@ -395,7 +392,9 @@ func checkAndUpdateServices(filePath string, verbose bool, envFilePath string) {
 		// A service that asks for it gets the new version started beside the old one. Everything below is the
 		// ordinary update.
 		if service.Labels.ShouldSwap() {
-			swapService(serviceName, selectedTag, filePath, verbose, envFilePath, createRegistryAuth(info.Type, cfg))
+			swap := newSwap(serviceName, filePath, verbose, envFilePath)
+			swap.Auth = createRegistryAuth(info.Type, cfg)
+			swapService(swap, selectedTag, verbose)
 			continue
 		}
 
@@ -499,7 +498,7 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 		}
 
 		// Check if service is already running
-		if isServiceRunning(serviceName, runningServices) || swapRunning(serviceName, service, filePath, verbose) {
+		if isRunning(serviceName, service, runningServices, filePath, verbose) {
 			continue
 		}
 
@@ -630,7 +629,7 @@ func reconcileStoppedContainers(filePath string, verbose bool, envFilePath strin
 		}
 
 		// Check if service is running
-		if isServiceRunning(serviceName, runningServices) || swapRunning(serviceName, service, filePath, verbose) {
+		if isRunning(serviceName, service, runningServices, filePath, verbose) {
 			continue
 		}
 

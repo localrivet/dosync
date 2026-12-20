@@ -161,7 +161,8 @@ type DockerCompose struct {
 }
 
 type Service struct {
-	Image string `yaml:"image"`
+	Image  string               `yaml:"image"`
+	Labels syncer.ServiceLabels `yaml:"labels"`
 }
 
 // DigitalOcean API response for tags
@@ -304,6 +305,11 @@ var handleRollingUpdate = func(cfg *RollingUpdateConfig, filePath string, envFil
 		// Check if service should be skipped (configured in dosync.yaml)
 		if serviceConfig, exists := appCfg.Services[serviceName]; exists && serviceConfig.Skip {
 			fmt.Printf("[Rolling Update] Skipping service %s as configured in dosync.yaml\n", serviceName)
+			continue
+		}
+
+		if service.Labels.ShouldSwap() {
+			fmt.Printf("[Rolling Update] Service %s has the label dosync.swap, which only works with SYNC_ROLLING_UPDATE=false. It is left alone.\n", serviceName)
 			continue
 		}
 

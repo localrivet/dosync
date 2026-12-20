@@ -1,51 +1,84 @@
 package replica
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// A swap starts the new version beside the old one and shuts the old one down only when the new one is healthy:
+// A swap starts the new version beside the old one and shuts the old one down only when the new one has proved itself:
 //
-//	pull -> start beside -> wait until healthy -> write the compose file -> drain -> stop the old one
+//	check -> pull -> start beside -> healthy -> drain -> still healthy? -> write the compose file -> stop the old one
 //
-// Until the new version is healthy the old one is not touched, and neither is the compose file. A version that
-// does not download, start or get healthy is removed again and the old one carries on.
+// Until the last step the old version is not touched. A version that does not download, start, or become and stay
+// healthy is removed again and the old one carries on.
 //
 // A service asks for it with the label dosync.swap=true. Every other service is updated as before
-// (UpdateDockerComposeAndRestart).
+// (UpdateDockerComposeAndRestart). It needs a healthcheck, and a proxy in front that checks health itself and looks
+// the service up again when containers change: by name, Docker already sends requests to a copy that is still starting.
 const (
-	SwapLabel        = "dosync.swap"         // "true" turns it on
-	SwapTimeoutLabel = "dosync.swap.timeout" // how long the new version may take to become healthy
-	SwapDrainLabel   = "dosync.swap.drain"   // how long both run before the old one is told to stop
+	SwapLabel        = "dosync.swap"                // "true" turns it on
+	SwapTimeoutLabel = "dosync.swap.timeout"        // how long the new version may take to become healthy
+	SwapDrainLabel   = "dosync.swap.drain"          // how long both run before the old one is told to stop
+	SwapSharedLabel  = "dosync.swap.shared-volumes" // "true": two copies may write to the same volumes
 
 	defaultSwapTimeout = 2 * time.Minute
 	defaultSwapDrain   = 10 * time.Second
 )
 
-// ErrUnhealthy means the new version ran but never became healthy. Trying the same version again will not help.
-var ErrUnhealthy = errors.New("the new version did not become healthy")
-
-// runDocker runs the Docker CLI and returns stdout. Tests replace it, and swapSleep.
 var (
-	runDocker = func(args ...string) (string, error) {
-		cmd := exec.Command("docker", args...)
-		var stdout, stderr strings.Builder
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			return stdout.String(), fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
-		}
-		return stdout.String(), nil
-	}
-	swapSleep = time.Sleep
+	// ErrUnhealthy means the new version was started but did not become and stay healthy.
+	ErrUnhealthy = errors.New("the new version is not healthy")
+	// ErrKnownBad means this version was unhealthy before, with the same settings. It is not started again.
+	ErrKnownBad = errors.New("this version was not healthy before; waiting for a newer version, a change to the service in the compose file, or a restart of DOSync")
+	// ErrStarting means an earlier round left a copy that is still starting. The next round decides.
+	ErrStarting = errors.New("a copy is still starting; looking again next round")
 )
+
+// Tests replace these.
+var (
+	runDocker = dockerCLI
+	swapSleep = time.Sleep
+	swapNow   = time.Now
+)
+
+// knownBad remembers, per project and service, the version and settings that were unhealthy.
+var knownBad = map[string]string{}
+
+// dockerCLI runs the Docker CLI and returns stdout. Every command has a limit, so one that hangs cannot stop the
+// updates of all services. "docker stop" ends by itself after the container's stop_grace_period.
+func dockerCLI(args ...string) (string, error) {
+	limit := time.Minute
+	switch {
+	case args[0] == "pull", args[0] == "stop", args[0] == "compose" && contains(args, "up"):
+		limit = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = 5 * time.Second
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if args[0] == "logs" {
+		cmd.Stderr = &stdout
+	}
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no answer within %s", limit)
+	}
+	if err != nil {
+		return stdout.String(), fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
 
 // Swap describes one service that is updated by a swap.
 type Swap struct {
@@ -54,87 +87,372 @@ type Swap struct {
 	EnvFilePath string
 	Verbose     bool
 	Auth        *RegistryAuth
-	// WriteTag records the new tag in the compose file. It is called once the new version is healthy.
-	WriteTag func(tag string) error
+	// EditTag changes the service's image tag in the given compose file. The swap checks what it did.
+	EditTag func(filePath, tag string) error
 }
 
-// swapPlan is what the compose file says about the service.
-type swapPlan struct {
-	project        string
-	repo           string // the image without its tag
-	tag            string
-	timeout, drain time.Duration
+type resolvedFile struct {
+	Services map[string]json.RawMessage `json:"services"`
+	Networks map[string]struct {
+		Name string `json:"name"`
+	} `json:"networks"`
+}
+
+type resolvedService struct {
+	Image         string            `json:"image"`
+	Platform      string            `json:"platform"`
+	ContainerName string            `json:"container_name"`
+	NetworkMode   string            `json:"network_mode"`
+	Labels        map[string]string `json:"labels"`
+	Scale         *int              `json:"scale"`
+	Deploy        struct {
+		Mode     string `json:"mode"`
+		Replicas *int   `json:"replicas"`
+	} `json:"deploy"`
+	Ports []struct {
+		Published string `json:"published"`
+	} `json:"ports"`
+	Networks map[string]*struct {
+		IPv4 string `json:"ipv4_address"`
+		IPv6 string `json:"ipv6_address"`
+		MAC  string `json:"mac_address"`
+	} `json:"networks"`
+	Volumes []struct {
+		Type     string `json:"type"`
+		Source   string `json:"source"`
+		Target   string `json:"target"`
+		ReadOnly bool   `json:"read_only"`
+	} `json:"volumes"`
+}
+
+// plan is what the resolved compose file says about the service.
+type plan struct {
+	resolvedService
+	project, repo, tag string
+	copies             int
+	timeout, drain     time.Duration
+	networks           map[string]string // key in the file -> name in Docker
+	settings           string            // changes when anything about the service changes
 }
 
 type copyOf struct {
-	id, tag string
-	running bool
+	id, tag, status, health string
+	restarted               bool
 }
 
-// plan reads the resolved compose file and refuses a service that cannot run twice side by side. Nothing has been
-// touched when it refuses.
-func (s Swap) plan() (swapPlan, error) {
-	p := swapPlan{timeout: defaultSwapTimeout, drain: defaultSwapDrain}
-	no := func(format string, a ...any) (swapPlan, error) {
-		return swapPlan{}, fmt.Errorf("cannot swap %s: %s", s.Service, fmt.Sprintf(format, a...))
-	}
-	if s.Service == "dosync" {
-		return no("DOSync cannot run twice")
-	}
-	raw, err := os.ReadFile(s.FilePath)
+// alive: the container runs, or Docker is about to run it again.
+func (c copyOf) alive() bool {
+	return c.status == "running" || c.status == "restarting" || c.status == "paused"
+}
+
+// good: it serves, as far as Docker can tell.
+func (c copyOf) good() bool {
+	return c.status == "running" && (c.health == "healthy" || c.health == "none")
+}
+
+func (c copyOf) starting() bool {
+	return c.status == "running" && c.health == "starting"
+}
+
+// Running reports whether any copy of the service runs. An error means it could not be found out.
+func (s Swap) Running() (bool, error) {
+	project, err := s.project()
 	if err != nil {
-		return p, err
+		return false, err
 	}
-	// Inside DOSync's container the directory is /app, so the name Compose falls back to would be the wrong project.
-	if p.project = topLevelName(raw); p.project == "" {
-		return no("the compose file needs a top-level name:, the name of the running project")
-	}
-	out, err := runDocker(append(s.compose(p.project), "config", "--format", "json")...)
+	all, err := s.list(project)
+	return count(all, copyOf.alive) > 0, err
+}
+
+// Settle clears up after a swap that was interrupted, and must succeed before anything else is done. The compose
+// file names the version that should run; another version goes only if a copy of the right one serves.
+func (s Swap) Settle() error {
+	p, err := s.plan()
 	if err != nil {
-		return p, err
+		return err
 	}
-	var file struct {
-		Services map[string]struct {
-			Image         string            `json:"image"`
-			ContainerName string            `json:"container_name"`
-			NetworkMode   string            `json:"network_mode"`
-			Labels        map[string]string `json:"labels"`
-			Ports         []struct {
-				Published string `json:"published"`
-			} `json:"ports"`
-		} `json:"services"`
+	all, err := s.list(p.project)
+	if err != nil {
+		return err
 	}
-	if err := json.Unmarshal([]byte(out), &file); err != nil {
-		return p, fmt.Errorf("cannot read the resolved compose file: %w", err)
-	}
-	svc, ok := file.Services[s.Service]
-	switch {
-	case !ok:
-		return no("it is not in the compose file")
-	case svc.ContainerName != "":
-		return no("container_name %q can only be used once; remove it", svc.ContainerName)
-	case svc.NetworkMode == "host" || strings.HasPrefix(svc.NetworkMode, "container:") || strings.HasPrefix(svc.NetworkMode, "service:"):
-		return no("network_mode %q shares its ports with the old version; use a network and a proxy", svc.NetworkMode)
-	}
-	for _, port := range svc.Ports {
-		if port.Published != "" && port.Published != "0" {
-			return no("port %s of the host can only be used once; publish it from a proxy in front instead", port.Published)
+	var right, other []copyOf
+	for _, c := range all {
+		if c.tag == p.tag {
+			right = append(right, c)
+		} else {
+			other = append(other, c)
 		}
 	}
+	switch {
+	case len(other) == 0:
+		return nil
+	case count(right, copyOf.good) > 0:
+		s.log("removing %d container(s) of another version that an earlier round left behind", len(other))
+		return s.remove(other)
+	case count(right, copyOf.starting) > 0:
+		return ErrStarting
+	case count(right, copyOf.alive) > 0 && count(other, copyOf.good) > 0:
+		s.log("%s from the compose file is not healthy, another version is; keeping that one", p.tag)
+		return s.remove(right)
+	}
+	return nil // nothing serves for certain, so nothing is removed
+}
+
+// Update brings the service to tag. It returns false if the service already runs it. Call Settle first.
+func (s Swap) Update(tag string) (bool, error) {
+	p, err := s.plan()
+	if err != nil {
+		return false, err
+	}
+	old, err := s.list(p.project)
+	if err != nil {
+		return false, err
+	}
+	if n := count(old, copyOf.alive); n > 0 && n == count(old, func(c copyOf) bool { return c.alive() && c.tag == tag }) {
+		if p.tag != tag {
+			return false, s.writeTag(p, tag)
+		}
+		return false, nil
+	}
+	if knownBad[p.project+"/"+s.Service] == tag+p.settings {
+		return false, ErrKnownBad
+	}
+
+	// Everything that can be refused is refused here, before anything has started.
+	if err := s.canRunTwice(p, old); err != nil {
+		return false, err
+	}
+	if err := s.trialEdit(p, tag); err != nil {
+		return false, err
+	}
+	image := p.repo + ":" + tag
+	if s.Auth != nil && s.Auth.Server != "" {
+		if err := dockerLogin(s.Auth.Server, s.Auth.Username, s.Auth.Password, s.Verbose); err != nil {
+			s.log("Warning: Docker authentication failed for %s: %v", s.Auth.Server, err) // the image may be public
+		}
+	}
+	s.log("downloading %s; the old version keeps running", image)
+	pull := []string{"pull", "-q", image}
+	if p.Platform != "" {
+		pull = []string{"pull", "-q", "--platform", p.Platform, image}
+	}
+	if _, err := runDocker(pull...); err != nil {
+		return false, fmt.Errorf("could not download the new version: %w", err)
+	}
+
+	// The download can take minutes. Look again: someone may have edited the file or recreated the container.
+	if p, err = s.plan(); err != nil {
+		return false, err
+	}
+	if p.repo+":"+tag != image {
+		return false, errors.New("the image in the compose file changed during the download")
+	}
+	if old, err = s.list(p.project); err != nil {
+		return false, err
+	}
+	if count(old, copyOf.alive) == 0 {
+		return s.startFirst(p, tag)
+	}
+	if err := s.canRunTwice(p, old); err != nil {
+		return false, err
+	}
+	if old, err = s.removeDead(old); err != nil {
+		return false, err
+	}
+
+	fresh, err := s.startBeside(p, old, tag)
+	if err == nil {
+		err = s.waitHealthy(fresh, p.timeout)
+	}
+	if err == nil {
+		s.log("%s is healthy; the old version stops in %s", tag, p.drain)
+		swapSleep(p.drain)
+		if err = s.stillHealthy(p.project, fresh); err == nil {
+			err = s.writeTag(p, tag)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, ErrUnhealthy) {
+			knownBad[p.project+"/"+s.Service] = tag + p.settings
+		}
+		if rmErr := s.remove(fresh); rmErr != nil {
+			s.log("Warning: the new version could not be removed, trying again next round: %v", rmErr)
+		}
+		return false, fmt.Errorf("%w (%s)", err, s.oldState(p.project, old))
+	}
+	delete(knownBad, p.project+"/"+s.Service)
+	if err := s.remove(old); err != nil {
+		s.log("Warning: the old version could not be removed, trying again next round: %v", err)
+	}
+	s.log("now running %s", tag)
+	return true, nil
+}
+
+// swapDependency looks for the copies of a service that has the swap label. One healthy copy is enough.
+func swapDependency(service, project string) (found, healthy bool, status string) {
+	out, err := runDocker("ps", "-q", "--no-trunc",
+		"--filter", "label="+SwapLabel+"=true",
+		"--filter", "label=com.docker.compose.project="+project,
+		"--filter", "label=com.docker.compose.service="+service)
+	if err != nil {
+		return false, false, ""
+	}
+	for _, id := range strings.Fields(out) {
+		c, err := Swap{Service: service}.state(id)
+		if err != nil {
+			continue
+		}
+		if c.good() {
+			return true, true, c.health
+		}
+		found, status = true, c.status+" "+c.health
+	}
+	return found, false, status
+}
+
+func (s Swap) project() (string, error) {
+	raw, err := os.ReadFile(s.FilePath)
+	if err != nil {
+		return "", err
+	}
+	// Inside DOSync's container the directory is /app, so the name Compose falls back to would be the wrong project.
+	if m := topLevelNameRe.FindSubmatch(raw); m != nil {
+		return string(m[1]), nil
+	}
+	return "", s.refuse("the compose file needs a top-level name: with the name of the running project")
+}
+
+var topLevelNameRe = regexp.MustCompile(`(?m)^name:[ \t]*["']?([a-z0-9][a-z0-9_-]*)["']?[ \t\r]*(?:#.*)?$`)
+
+func (s Swap) refuse(format string, a ...any) error {
+	return fmt.Errorf("cannot swap %s: %s", s.Service, fmt.Sprintf(format, a...))
+}
+
+func (s Swap) plan() (plan, error) {
+	if s.Service == "dosync" {
+		return plan{}, s.refuse("DOSync cannot run twice")
+	}
+	project, err := s.project()
+	if err != nil {
+		return plan{}, err
+	}
+	file, err := s.resolve(project, s.FilePath)
+	if err != nil {
+		return plan{}, err
+	}
+	raw, ok := file.Services[s.Service]
+	if !ok {
+		return plan{}, s.refuse("it is not in the compose file")
+	}
+	p := plan{project: project, copies: 1, timeout: defaultSwapTimeout, drain: defaultSwapDrain, networks: map[string]string{}}
+	if err := json.Unmarshal(raw, &p.resolvedService); err != nil {
+		return plan{}, fmt.Errorf("cannot read %s in the resolved compose file: %w", s.Service, err)
+	}
+	p.settings = fmt.Sprintf(" %x", sha256.Sum256(raw))
+	if p.repo, p.tag, ok = splitImage(p.Image); !ok {
+		return plan{}, s.refuse("image %q must have a tag and no digest", p.Image)
+	}
+	if p.Scale != nil {
+		p.copies = *p.Scale
+	}
+	if p.Deploy.Replicas != nil {
+		p.copies = *p.Deploy.Replicas
+	}
+	if p.copies < 1 || p.Deploy.Mode != "" && p.Deploy.Mode != "replicated" {
+		return plan{}, s.refuse("it must run at least one copy in the normal mode")
+	}
 	for label, to := range map[string]*time.Duration{SwapTimeoutLabel: &p.timeout, SwapDrainLabel: &p.drain} {
-		if v := svc.Labels[label]; v != "" {
+		if v := p.Labels[label]; v != "" {
 			if *to, err = time.ParseDuration(v); err != nil || *to < 0 {
-				return no("label %s: %q is not a duration like 30s", label, v)
+				return plan{}, s.refuse("label %s: %q is not a duration like 30s", label, v)
 			}
 		}
 	}
-	p.repo, p.tag = splitImage(svc.Image)
+	for key := range p.Networks {
+		if p.networks[key] = file.Networks[key].Name; p.networks[key] == "" {
+			return plan{}, s.refuse("the name of network %s is not known", key)
+		}
+	}
 	return p, nil
 }
 
-func (s Swap) compose(project string, extraFiles ...string) []string {
-	args := []string{"compose", "-f", s.FilePath}
-	for _, f := range extraFiles {
+// canRunTwice refuses a service of which two copies get in each other's way.
+func (s Swap) canRunTwice(p plan, old []copyOf) error {
+	if p.ContainerName != "" {
+		return s.refuse("container_name %q can only be used once; remove it", p.ContainerName)
+	}
+	if p.NetworkMode != "" && p.NetworkMode != "bridge" {
+		return s.refuse("network_mode %q shares its ports with the old version; use a network and a proxy", p.NetworkMode)
+	}
+	for _, port := range p.Ports {
+		if port.Published != "" && port.Published != "0" {
+			return s.refuse("port %s of the host can only be used once; publish it from a proxy in front instead", port.Published)
+		}
+	}
+	for name, n := range p.Networks {
+		if n != nil && n.IPv4+n.IPv6+n.MAC != "" {
+			return s.refuse("its fixed address in network %s can only be used once", name)
+		}
+	}
+	for _, v := range p.Volumes {
+		if v.Type == "tmpfs" || v.ReadOnly || p.Labels[SwapSharedLabel] == "true" {
+			continue
+		}
+		return s.refuse("two copies would write to %s at the same time, which destroys a database. Mount it read-only, "+
+			"or set %s=true if the app is made for that", v.Target, SwapSharedLabel)
+	}
+	for _, c := range old {
+		if !c.alive() {
+			continue
+		}
+		var mounts []struct{ Type, Name, Destination string }
+		if err := inspectJSON(c.id, "{{json .Mounts}}", &mounts); err != nil {
+			return err
+		}
+		for _, m := range mounts {
+			if m.Type == "volume" && anonymousRe.MatchString(m.Name) {
+				return s.refuse("its data in %s is in a volume without a name, which the new version would not get; give it a name", m.Destination)
+			}
+		}
+		// Traefik drops a router that two containers define differently, and then nobody gets an answer.
+		var labels map[string]string
+		if err := inspectJSON(c.id, "{{json .Config.Labels}}", &labels); err != nil {
+			return err
+		}
+		if !sameTraefik(labels, p.Labels) {
+			return s.refuse("its traefik labels were changed; apply them first with: docker compose up -d %s", s.Service)
+		}
+	}
+	return nil
+}
+
+var anonymousRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func sameTraefik(a, b map[string]string) bool {
+	for _, pair := range [][2]map[string]string{{a, b}, {b, a}} {
+		for k, v := range pair[0] {
+			if other, ok := pair[1][k]; strings.HasPrefix(k, "traefik.") && (!ok || other != v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func inspectJSON(id, format string, to any) error {
+	out, err := runDocker("inspect", "-f", format, id)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(out), to); err != nil {
+		return fmt.Errorf("unexpected answer about container %s: %w", short(id), err)
+	}
+	return nil
+}
+
+func (s Swap) compose(project string, files ...string) []string {
+	args := []string{"compose"}
+	for _, f := range files {
 		args = append(args, "-f", f)
 	}
 	args = append(args, "--project-name", project)
@@ -144,9 +462,21 @@ func (s Swap) compose(project string, extraFiles ...string) []string {
 	return args
 }
 
-// copies lists the service's own containers, by the labels Compose puts on them. Names are not used: "app" is also
-// part of "app_db".
-func (s Swap) copies(project string) ([]copyOf, error) {
+func (s Swap) resolve(project string, files ...string) (resolvedFile, error) {
+	var file resolvedFile
+	out, err := runDocker(append(s.compose(project, files...), "config", "--format", "json")...)
+	if err != nil {
+		return file, err
+	}
+	if err := json.Unmarshal([]byte(out), &file); err != nil {
+		return file, fmt.Errorf("cannot read the resolved compose file: %w", err)
+	}
+	return file, nil
+}
+
+// list finds the service's own containers by the labels Compose puts on them. Names are not used: "app" is also part
+// of "app_db".
+func (s Swap) list(project string) ([]copyOf, error) {
 	out, err := runDocker("ps", "-a", "--no-trunc",
 		"--filter", "label=com.docker.compose.project="+project,
 		"--filter", "label=com.docker.compose.service="+s.Service,
@@ -157,233 +487,326 @@ func (s Swap) copies(project string) ([]copyOf, error) {
 	}
 	var all []copyOf
 	for _, id := range strings.Fields(out) {
-		// .Config.Image is the reference it was started with; docker ps shows a bare ID once the tag has moved.
-		out, err := runDocker("inspect", "-f", "{{.State.Running}} {{.Config.Image}}", id)
+		c, err := s.state(id)
 		if err != nil {
 			return nil, err
 		}
-		f := strings.Fields(out)
-		if len(f) != 2 {
-			return nil, fmt.Errorf("unexpected answer about container %s: %q", short(id), out)
-		}
-		_, tag := splitImage(f[1])
-		all = append(all, copyOf{id: id, tag: tag, running: f[0] == "true"})
+		all = append(all, c)
 	}
 	return all, nil
 }
 
-// Running reports whether any copy of the service runs.
-func (s Swap) Running() (bool, error) {
-	raw, err := os.ReadFile(s.FilePath)
-	if err != nil {
-		return false, err
-	}
-	all, err := s.copies(topLevelName(raw))
-	if err != nil {
-		return false, err
-	}
+// removeDead removes copies that do not run: Compose would start them again together with the new version.
+func (s Swap) removeDead(all []copyOf) ([]copyOf, error) {
+	var alive, dead []copyOf
 	for _, c := range all {
-		if c.running {
-			return true, nil
+		if c.alive() {
+			alive = append(alive, c)
+		} else {
+			dead = append(dead, c)
 		}
 	}
-	return false, nil
+	return alive, s.remove(dead)
 }
 
-// Update brings the service to tag. It returns false if the service already runs it.
-func (s Swap) Update(tag string) (bool, error) {
-	p, err := s.plan()
-	if err != nil {
+// startFirst is for a service of which nothing runs, so there is nothing to protect.
+func (s Swap) startFirst(p plan, tag string) (bool, error) {
+	s.log("no copy is running; starting %s", tag)
+	if err := s.writeTag(p, tag); err != nil {
 		return false, err
 	}
-	old, err := s.finishInterrupted(p)
-	if err != nil {
-		return false, err
-	}
-	if len(old) == 0 {
-		return false, fmt.Errorf("cannot swap %s: no copy of it is running", s.Service)
-	}
-	current := true
-	for _, c := range old {
-		current = current && c.running && c.tag == tag
-	}
-	if current {
-		if p.tag != tag {
-			return false, s.WriteTag(tag)
-		}
-		return false, nil
-	}
-
-	image := p.repo + ":" + tag
-	if s.Auth != nil && s.Auth.Server != "" {
-		if err := dockerLogin(s.Auth.Server, s.Auth.Username, s.Auth.Password, s.Verbose); err != nil {
-			s.log("Warning: Docker authentication failed for %s: %v", s.Auth.Server, err) // the image may be public
-		}
-	}
-	s.log("downloading %s; the old version keeps running", image)
-	if _, err := runDocker("pull", "-q", image); err != nil {
-		return false, fmt.Errorf("could not download the new version, the old one keeps running: %w", err)
-	}
-
-	// The tag comes from a second file, so the real one changes only once the new version has proved itself.
-	override, err := writeOverride(s.Service, image)
-	if err != nil {
-		return false, err
-	}
-	defer os.Remove(override)
-	s.log("starting %s beside the old version", tag)
-	_, upErr := runDocker(append(s.compose(p.project, override), "up", "-d", "--no-deps", "--no-recreate",
-		"--scale", s.Service+"="+strconv.Itoa(2*len(old)), s.Service)...)
-
-	all, err := s.copies(p.project)
-	if err != nil {
-		return false, err // the next round clears up what was started
-	}
-	fresh := without(all, old)
-	if upErr == nil && len(fresh) != len(old) {
-		upErr = fmt.Errorf("expected %d new containers, found %d", len(old), len(fresh))
-	}
-	if upErr == nil {
-		upErr = s.waitHealthy(fresh, p.timeout)
-	}
-	if upErr == nil {
-		if err := s.WriteTag(tag); err != nil {
-			upErr = fmt.Errorf("could not write the compose file: %w", err)
-		}
-	}
-	if upErr != nil {
-		s.remove(fresh)
-		return false, fmt.Errorf("the old version keeps running: %w", upErr)
-	}
-
-	s.log("%s is healthy; the old version stops in %s", tag, p.drain)
-	swapSleep(p.drain)
-	s.remove(old)
-	s.log("now running %s", tag)
-	return true, nil
+	_, err := runDocker(append(s.compose(p.project, s.FilePath), "up", "-d", "--no-deps", s.Service)...)
+	return err == nil, err
 }
 
-// finishInterrupted clears up after a DOSync that was stopped in the middle of a swap, and returns the copies that
-// remain. The compose file decides: it names the new version from the moment that version was healthy. Copies of
-// another version go, but only if a running copy of the right one is there.
-func (s Swap) finishInterrupted(p swapPlan) ([]copyOf, error) {
-	all, err := s.copies(p.project)
+// startBeside starts the new copies and returns them, also when something went wrong after some had started.
+func (s Swap) startBeside(p plan, old []copyOf, tag string) ([]copyOf, error) {
+	override, err := s.writeOverride(p, tag)
 	if err != nil {
 		return nil, err
 	}
-	var keep, other []copyOf
-	right := false
+	defer os.Remove(override)
+	s.log("starting %s beside the old version", tag)
+	_, upErr := runDocker(append(s.compose(p.project, s.FilePath, override), "up", "-d", "--no-deps", "--no-recreate",
+		"--scale", fmt.Sprintf("%s=%d", s.Service, len(old)+p.copies), s.Service)...)
+	all, err := s.list(p.project)
+	if err != nil {
+		return nil, errors.Join(upErr, err) // Settle clears up what was started
+	}
+	was := map[string]bool{}
+	for _, c := range old {
+		was[c.id] = true
+	}
+	var fresh []copyOf
 	for _, c := range all {
-		if c.tag == p.tag {
-			keep = append(keep, c)
-			right = right || c.running
-		} else {
-			other = append(other, c)
+		// Only what is new AND of the new version is ours. Someone else may have recreated the old one meanwhile.
+		if !was[c.id] && c.tag == tag {
+			fresh = append(fresh, c)
 		}
 	}
-	if !right || len(other) == 0 {
-		return all, nil
+	if upErr == nil && len(fresh) != p.copies {
+		upErr = fmt.Errorf("expected %d new container(s), found %d", p.copies, len(fresh))
 	}
-	s.log("removing %d container(s) that an interrupted swap left behind", len(other))
-	s.remove(other)
-	return keep, nil
+	return fresh, upErr
+}
+
+// writeOverride writes the second compose file for the start: the new tag, so that the real file changes only at the
+// end, and the networks as they are. If a network's settings were edited, Compose would otherwise stop the old
+// version to create the network anew.
+func (s Swap) writeOverride(p plan, tag string) (string, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "services:\n  %q:\n    image: %q\n", s.Service, p.repo+":"+tag)
+	existing := ""
+	for key, name := range p.networks {
+		out, err := runDocker("network", "ls", "--filter", "name="+name, "--format", "{{.Name}}")
+		if err != nil {
+			return "", err
+		}
+		if contains(strings.Fields(out), name) {
+			existing += fmt.Sprintf("  %q: !override\n    external: true\n    name: %q\n", key, name)
+		}
+	}
+	if existing != "" {
+		b.WriteString("networks:\n" + existing)
+	}
+	f, err := os.CreateTemp("", "dosync-swap-*.yaml")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(b.String())
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func (s Swap) waitHealthy(fresh []copyOf, timeout time.Duration) error {
-	for waited := time.Duration(0); ; waited += time.Second {
+	ids := map[string]bool{}
+	for _, c := range fresh {
+		ids[c.id] = true
+	}
+	for start := swapNow(); ; swapSleep(time.Second) {
 		ready := 0
-		for _, c := range fresh {
-			out, err := runDocker("inspect", "-f",
-				"{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}}", c.id)
-			if err != nil {
-				return err
-			}
-			f := strings.Fields(out)
-			if len(f) != 3 {
-				return fmt.Errorf("unexpected answer about container %s: %q", short(c.id), out)
-			}
+		for id := range ids {
+			c, err := s.state(id)
 			switch {
-			case f[0] != "running" && f[0] != "created" || f[2] != "0":
-				return s.unhealthy(c, "it stopped by itself")
-			case f[1] == "none":
-				return fmt.Errorf("%w: the service has no healthcheck, so DOSync cannot tell when it is ready", ErrUnhealthy)
-			case f[1] == "unhealthy":
-				return s.unhealthy(c, "its healthcheck failed")
-			case f[1] == "healthy":
+			case err != nil:
+				return err
+			case c.status != "running" && c.status != "created" || c.restarted:
+				return s.unhealthy(id, "it stopped by itself")
+			case c.health == "none":
+				return s.unhealthy(id, "it has no healthcheck, so DOSync cannot tell when it is ready")
+			case c.health == "unhealthy":
+				return s.unhealthy(id, "its healthcheck failed")
+			case c.health == "healthy":
 				ready++
 			}
 		}
-		if ready == len(fresh) {
+		if ready == len(ids) {
 			return nil
 		}
-		if waited >= timeout {
-			return s.unhealthy(fresh[0], fmt.Sprintf("not healthy after %s (label %s)", timeout, SwapTimeoutLabel))
+		if swapNow().Sub(start) >= timeout {
+			return s.unhealthy(fresh[0].id, fmt.Sprintf("it was not ready after %s (label %s)", timeout, SwapTimeoutLabel))
 		}
-		swapSleep(time.Second)
 	}
 }
 
-// unhealthy keeps the last lines the container wrote, because the container is about to go.
-func (s Swap) unhealthy(c copyOf, why string) error {
-	out, err := exec.Command("docker", "logs", "--tail", "20", c.id).CombinedOutput()
-	if err == nil && len(out) > 0 {
+// stillHealthy is the last look before the old version goes.
+func (s Swap) stillHealthy(project string, fresh []copyOf) error {
+	all, err := s.list(project)
+	if err != nil {
+		return err
+	}
+	now := map[string]copyOf{}
+	for _, c := range all {
+		now[c.id] = c
+	}
+	for _, c := range fresh {
+		if n := now[c.id]; n.status != "running" || n.health != "healthy" || n.restarted {
+			return s.unhealthy(c.id, "it failed while both versions were running")
+		}
+	}
+	return nil
+}
+
+func (s Swap) state(id string) (copyOf, error) {
+	// .Config.Image is the reference it was started with; docker ps shows a bare ID once the tag has moved.
+	out, err := runDocker("inspect", "-f",
+		"{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}} {{.Config.Image}}", id)
+	if err != nil {
+		return copyOf{}, err
+	}
+	f := strings.Fields(out)
+	if len(f) != 4 {
+		return copyOf{}, fmt.Errorf("unexpected answer about container %s: %q", short(id), out)
+	}
+	_, tag, _ := splitImage(f[3])
+	return copyOf{id: id, status: f[0], health: f[1], restarted: f[2] != "0", tag: tag}, nil
+}
+
+// unhealthy shows the last lines the container wrote, because the container is about to go.
+func (s Swap) unhealthy(id, why string) error {
+	if out, err := runDocker("logs", "--tail", "20", id); err == nil && out != "" {
 		s.log("last lines of the failed version:\n%s", out)
 	}
 	return fmt.Errorf("%w: %s", ErrUnhealthy, why)
 }
 
-// remove stops containers the polite way, so a request in progress can finish within stop_grace_period.
-func (s Swap) remove(list []copyOf) {
-	for _, c := range list {
-		if _, err := runDocker("stop", c.id); err != nil {
-			s.log("Warning: %v", err)
+// oldState says what is true about the old version after a failure, and starts what stopped.
+func (s Swap) oldState(project string, old []copyOf) string {
+	all, err := s.list(project)
+	if err != nil {
+		return "the state of the old version is not known: " + err.Error()
+	}
+	now := map[string]copyOf{}
+	for _, c := range all {
+		now[c.id] = c
+	}
+	alive := 0
+	for _, c := range old {
+		n, ok := now[c.id]
+		if ok && !n.alive() {
+			if _, err := runDocker("start", c.id); err != nil {
+				s.log("Warning: the old version had stopped and does not start: %v", err)
+				continue
+			}
+			s.log("Warning: the old version had stopped; started it again")
+			ok = true
 		}
-		if _, err := runDocker("rm", "-f", c.id); err != nil {
-			s.log("Warning: %v", err) // finishInterrupted tries again next round
+		if ok {
+			alive++
 		}
 	}
+	if alive == 0 {
+		return "WARNING: the old version is not running either"
+	}
+	return "the old version keeps running"
+}
+
+// remove stops containers the polite way, so a request in progress can finish within stop_grace_period.
+func (s Swap) remove(list []copyOf) error {
+	var all error
+	for _, c := range list {
+		if c.alive() {
+			if _, err := runDocker("stop", c.id); err != nil {
+				s.log("Warning: %v", err)
+			}
+		}
+		if _, err := runDocker("rm", "-f", c.id); err != nil {
+			all = errors.Join(all, err)
+		}
+	}
+	return all
+}
+
+// trialEdit changes the tag in a copy of the compose file and lets Compose read it. A file that DOSync cannot edit
+// correctly is found out before the new version starts, and without risk to the real one.
+func (s Swap) trialEdit(p plan, tag string) error {
+	raw, err := os.ReadFile(s.FilePath)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(s.FilePath), ".dosync-swap-*.yaml") // same folder: paths in it are relative
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); errors.Join(err, f.Close()) != nil {
+		return fmt.Errorf("cannot write a copy of the compose file: %w", err)
+	}
+	before, err := s.resolve(p.project, s.FilePath)
+	if err != nil {
+		return err
+	}
+	if err := s.EditTag(f.Name(), tag); err != nil {
+		return s.refuse("its tag cannot be changed in the compose file (the image: line must come before any indented "+
+			"block of the service): %v", err)
+	}
+	return s.checkEdit(p, tag, before, f.Name())
+}
+
+// checkEdit makes sure the edited file says the new tag for this service and the same as before for every other.
+func (s Swap) checkEdit(p plan, tag string, before resolvedFile, edited string) error {
+	after, err := s.resolve(p.project, edited)
+	if err != nil {
+		return s.refuse("the compose file cannot be read after changing the tag; write image: as plain repository:tag: %v", err)
+	}
+	if len(after.Services) != len(before.Services) {
+		return s.refuse("changing the tag changes the list of services")
+	}
+	for name := range before.Services {
+		var b, a struct {
+			Image string `json:"image"`
+		}
+		if err := errors.Join(json.Unmarshal(before.Services[name], &b), json.Unmarshal(after.Services[name], &a)); err != nil {
+			return err
+		}
+		want := b.Image
+		if name == s.Service {
+			want = p.repo + ":" + tag
+		}
+		if a.Image != want {
+			return s.refuse("changing the tag in the compose file gives %s the image %q instead of %q; write image: as plain repository:tag", name, a.Image, want)
+		}
+	}
+	return nil
+}
+
+// writeTag records the new tag in the real compose file, and puts the file back if that did not work out.
+func (s Swap) writeTag(p plan, tag string) error {
+	before, err := s.resolve(p.project, s.FilePath)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(s.FilePath)
+	if err != nil {
+		return err
+	}
+	backup := filepath.Join(filepath.Dir(s.FilePath), "docker-compose.backup.yml") // the ordinary update's backup
+	if err := os.WriteFile(backup, raw, 0o644); err != nil {
+		s.log("Warning: could not write %s: %v", backup, err)
+	}
+	if err = s.EditTag(s.FilePath, tag); err == nil {
+		err = s.checkEdit(p, tag, before, s.FilePath)
+	}
+	if err != nil {
+		// In place, not by renaming: the file is mounted into DOSync's container.
+		return errors.Join(err, os.WriteFile(s.FilePath, raw, 0o644))
+	}
+	return nil
 }
 
 func (s Swap) log(format string, a ...any) {
 	fmt.Printf("SWAP %s: %s\n", s.Service, fmt.Sprintf(format, a...))
 }
 
-func writeOverride(service, image string) (string, error) {
-	f, err := os.CreateTemp("", "dosync-swap-*.yaml")
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	_, err = fmt.Fprintf(f, "services:\n  %q:\n    image: %q\n", service, image)
-	return f.Name(), err
-}
-
-func without(all, old []copyOf) []copyOf {
-	var rest []copyOf
-	for _, c := range all {
-		if !has(old, c.id) {
-			rest = append(rest, c)
+func count(list []copyOf, is func(copyOf) bool) int {
+	n := 0
+	for _, c := range list {
+		if is(c) {
+			n++
 		}
 	}
-	return rest
+	return n
 }
 
-func has(list []copyOf, id string) bool {
-	for _, c := range list {
-		if c.id == id {
+func contains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
 			return true
 		}
 	}
 	return false
 }
 
-// splitImage splits registry:5000/repo:tag into registry:5000/repo and tag.
-func splitImage(image string) (repo, tag string) {
-	image, _, _ = strings.Cut(image, "@")
-	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
-		return image[:i], image[i+1:]
+// splitImage splits registry:5000/repo:tag into registry:5000/repo and tag. ok is false without a tag or with a digest.
+func splitImage(image string) (repo, tag string, ok bool) {
+	repo, _, digest := strings.Cut(image, "@")
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		return repo[:i], repo[i+1:], !digest
 	}
-	return image, "latest"
+	return repo, "latest", false
 }
 
 func short(id string) string {
@@ -392,13 +815,3 @@ func short(id string) string {
 	}
 	return id
 }
-
-// topLevelName returns the compose file's name: field, or "".
-func topLevelName(compose []byte) string {
-	if m := topLevelNameRe.FindSubmatch(compose); m != nil {
-		return string(m[1])
-	}
-	return ""
-}
-
-var topLevelNameRe = regexp.MustCompile(`(?m)^name:\s*["']?([a-zA-Z0-9_-]+)["']?\s*(?:#.*)?$`)
