@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"dosync/internal/replica"
 )
@@ -38,7 +38,7 @@ func NewDockerHealthChecker(config HealthCheckConfig) (*DockerHealthChecker, err
 	}
 
 	// Create the Docker client
-	dockerClient, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	dockerClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}
@@ -81,7 +81,7 @@ func (d *DockerHealthChecker) CheckWithDetails(replica replica.Replica) (HealthC
 	defer cancel()
 
 	// Inspect the container to get its health state
-	containerInfo, err := d.dockerClient.ContainerInspect(ctx, replica.ContainerID)
+	inspect, err := d.dockerClient.ContainerInspect(ctx, replica.ContainerID, client.ContainerInspectOptions{})
 	if err != nil {
 		message := fmt.Sprintf("Failed to inspect container %s: %v", replica.ContainerID, err)
 		d.UpdateStatus(false, message)
@@ -93,6 +93,7 @@ func (d *DockerHealthChecker) CheckWithDetails(replica replica.Replica) (HealthC
 	}
 
 	// Check if the container has a health check configured
+	containerInfo := inspect.Container
 	if containerInfo.State == nil || containerInfo.State.Health == nil {
 		message := fmt.Sprintf("Container %s does not have a health check configured", replica.ContainerID)
 		d.UpdateStatus(false, message)

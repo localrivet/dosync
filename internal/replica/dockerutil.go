@@ -4,28 +4,19 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
-// NewCompatibleDockerClient returns a Docker client that matches the server's API version.
+// NewCompatibleDockerClient returns a Docker client that agrees on an API version with the server, and fails if the
+// server does not answer.
 func NewCompatibleDockerClient() (*client.Client, error) {
-	// Try default (newest) version first
-	cli, err := client.NewClientWithOpts(client.FromEnv)
-	if err == nil {
-		version, err := cli.ServerVersion(context.Background())
-		if err == nil {
-			return client.NewClientWithOpts(client.FromEnv, client.WithVersion(version.APIVersion))
-		}
-	}
-	// If that fails, try with a fallback version (e.g., 1.47)
-	fallbackVersion := "1.47"
-	cli, err = client.NewClientWithOpts(client.FromEnv, client.WithVersion(fallbackVersion))
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Docker client with fallback version: %w", err)
+		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}
-	version, err := cli.ServerVersion(context.Background())
-	if err != nil {
-		return nil, fmt.Errorf("failed to get Docker server version with fallback: %w", err)
+	if _, err := cli.ServerVersion(context.Background(), client.ServerVersionOptions{}); err != nil {
+		cli.Close()
+		return nil, fmt.Errorf("failed to get Docker server version: %w", err)
 	}
-	return client.NewClientWithOpts(client.FromEnv, client.WithVersion(version.APIVersion))
+	return cli, nil
 }

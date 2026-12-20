@@ -7,10 +7,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 )
 
 // ReplicaManager provides a unified API for handling service replicas
@@ -179,18 +177,16 @@ func (rm *ReplicaManager) UpdateReplica(r *Replica, newImageTag string) error {
 
 	// After successful update, fetch the new container ID
 	// The rolling update created a new container, so we need to refresh the replica info
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return fmt.Errorf("failed to create Docker client: %w", err)
 	}
 	defer cli.Close()
 
 	// Find the new container for this service
-	containers, err := cli.ContainerList(context.Background(), container.ListOptions{
-		All: true,
-		Filters: filters.NewArgs(
-			filters.Arg("label", fmt.Sprintf("com.docker.compose.service=%s", r.ServiceName)),
-		),
+	list, err := cli.ContainerList(context.Background(), client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("label", fmt.Sprintf("com.docker.compose.service=%s", r.ServiceName)),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to list containers: %w", err)
@@ -199,12 +195,13 @@ func (rm *ReplicaManager) UpdateReplica(r *Replica, newImageTag string) error {
 	// Find the newest container for this service (regardless of state)
 	// The container might be "created", "restarting", or "running" immediately after update
 	// We want the most recently created one since it's the result of our update
+	containers := list.Items
 	if len(containers) == 0 {
 		return fmt.Errorf("no containers found for service %s after update", r.ServiceName)
 	}
 
 	// Sort by creation time (newest first)
-	var newestContainer *types.Container
+	var newestContainer *container.Summary
 	for i := range containers {
 		c := &containers[i]
 		if newestContainer == nil || c.Created > newestContainer.Created {
@@ -214,7 +211,7 @@ func (rm *ReplicaManager) UpdateReplica(r *Replica, newImageTag string) error {
 
 	// Update the replica's container ID to the newest one
 	r.ContainerID = newestContainer.ID
-	r.Status = newestContainer.State
+	r.Status = string(newestContainer.State)
 	return nil
 }
 
@@ -238,29 +235,28 @@ func (rm *ReplicaManager) RollbackReplica(r *Replica) error {
 	r.PreviousImageTag = ""
 
 	// After successful rollback, fetch the new container ID
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return fmt.Errorf("failed to create Docker client for rollback: %w", err)
 	}
 	defer cli.Close()
 
 	// Find the new container for this service
-	containers, err := cli.ContainerList(context.Background(), container.ListOptions{
-		All: true,
-		Filters: filters.NewArgs(
-			filters.Arg("label", fmt.Sprintf("com.docker.compose.service=%s", r.ServiceName)),
-		),
+	list, err := cli.ContainerList(context.Background(), client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("label", fmt.Sprintf("com.docker.compose.service=%s", r.ServiceName)),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to list containers after rollback: %w", err)
 	}
 
+	containers := list.Items
 	if len(containers) == 0 {
 		return fmt.Errorf("no containers found for service %s after rollback", r.ServiceName)
 	}
 
 	// Find the newest container
-	var newestContainer *types.Container
+	var newestContainer *container.Summary
 	for i := range containers {
 		c := &containers[i]
 		if newestContainer == nil || c.Created > newestContainer.Created {
@@ -270,7 +266,7 @@ func (rm *ReplicaManager) RollbackReplica(r *Replica) error {
 
 	// Update the replica's container ID
 	r.ContainerID = newestContainer.ID
-	r.Status = newestContainer.State
+	r.Status = string(newestContainer.State)
 
 	fmt.Printf("Rollback successful for replica %s (new container: %s)\n", r.ServiceName, r.ContainerID[:12])
 	return nil

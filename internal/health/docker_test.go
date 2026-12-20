@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -31,11 +31,12 @@ type MockDockerClient struct {
 	CloseFunc        func() error
 }
 
-func (m *MockDockerClient) ContainerInspect(ctx context.Context, containerID string) (container.InspectResponse, error) {
+func (m *MockDockerClient) ContainerInspect(ctx context.Context, containerID string, _ client.ContainerInspectOptions) (client.ContainerInspectResult, error) {
 	if m.InspectFunc != nil {
-		return m.InspectFunc(ctx, containerID)
+		info, err := m.InspectFunc(ctx, containerID)
+		return client.ContainerInspectResult{Container: info}, err
 	}
-	return container.InspectResponse{}, fmt.Errorf("InspectFunc not implemented")
+	return client.ContainerInspectResult{}, fmt.Errorf("InspectFunc not implemented")
 }
 
 func (m *MockDockerClient) Close() error {
@@ -70,7 +71,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 	tests := []struct {
 		name            string
 		containerID     string // Use specific container ID for test case if needed
-		inspectRespBase *container.ContainerJSONBase
+		inspectRespBase *container.InspectResponse
 		inspectErr      error
 		expectedHealthy bool
 		expectedErr     bool
@@ -78,7 +79,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 	}{
 		{
 			name: "Healthy container",
-			inspectRespBase: &container.ContainerJSONBase{
+			inspectRespBase: &container.InspectResponse{
 				State: &container.State{Health: &container.Health{Status: container.Healthy}},
 			},
 			expectedHealthy: true,
@@ -86,7 +87,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 		},
 		{
 			name: "Unhealthy container",
-			inspectRespBase: &container.ContainerJSONBase{
+			inspectRespBase: &container.InspectResponse{
 				State: &container.State{Health: &container.Health{Status: container.Unhealthy}},
 			},
 			expectedHealthy: false,
@@ -94,7 +95,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 		},
 		{
 			name: "Starting container",
-			inspectRespBase: &container.ContainerJSONBase{
+			inspectRespBase: &container.InspectResponse{
 				State: &container.State{Health: &container.Health{Status: container.Starting}},
 			},
 			expectedHealthy: false,
@@ -102,7 +103,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 		},
 		{
 			name: "Container without health check",
-			inspectRespBase: &container.ContainerJSONBase{
+			inspectRespBase: &container.InspectResponse{
 				State: &container.State{Health: nil}, // No health check configured
 			},
 			expectedHealthy: false,
@@ -135,7 +136,7 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 					// Construct the full InspectResponse using the base
 					resp := container.InspectResponse{}
 					if tt.inspectRespBase != nil {
-						resp.ContainerJSONBase = tt.inspectRespBase
+						resp = *tt.inspectRespBase
 					}
 					return resp, tt.inspectErr
 				},
@@ -178,11 +179,8 @@ func TestDockerHealthChecker_Check(t *testing.T) {
 func TestDockerHealthChecker_ShouldCheck(t *testing.T) {
 	mockClient := &MockDockerClient{
 		InspectFunc: func(ctx context.Context, containerID string) (container.InspectResponse, error) {
-			// Correctly construct the response using ContainerJSONBase
 			return container.InspectResponse{
-				ContainerJSONBase: &container.ContainerJSONBase{
-					State: &container.State{Health: &container.Health{Status: container.Healthy}},
-				},
+				State: &container.State{Health: &container.Health{Status: container.Healthy}},
 			}, nil
 		},
 	}

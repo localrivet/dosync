@@ -10,9 +10,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"gopkg.in/yaml.v2"
 )
 
@@ -88,12 +87,14 @@ func (d *NamedServiceDetector) DetectReplicas(composeFile string) (map[string][]
 
 			// Inspect the container to get IP address and version
 			ctx := context.Background()
-			inspect, err := d.dockerClient.ContainerInspect(ctx, container.ID)
+			inspect, err := d.dockerClient.ContainerInspect(ctx, container.ID, client.ContainerInspectOptions{})
 			ipAddress := ""
 			if err == nil {
 				// Try to get the first network's IP address
-				for _, net := range inspect.NetworkSettings.Networks {
-					ipAddress = net.IPAddress
+				for _, net := range inspect.Container.NetworkSettings.Networks {
+					if net.IPAddress.IsValid() { // a stopped container has none
+						ipAddress = net.IPAddress.String()
+					}
 					break
 				}
 			}
@@ -126,7 +127,7 @@ func (d *NamedServiceDetector) DetectReplicas(composeFile string) (map[string][]
 				ServiceName: baseServiceName,
 				ReplicaID:   serviceInfo.ReplicaID,
 				ContainerID: container.ID,
-				Status:      container.State,
+				Status:      string(container.State),
 				Image:       image,
 				ImageTag:    imageTag,
 				ServiceID:   serviceID,
@@ -198,12 +199,12 @@ func (d *NamedServiceDetector) findNamedServiceGroups(composeFile string) (map[s
 }
 
 // getContainersByService retrieves all containers for each service
-func (d *NamedServiceDetector) getContainersByService(serviceGroups map[string][]ServiceNameInfo) (map[string][]types.Container, error) {
+func (d *NamedServiceDetector) getContainersByService(serviceGroups map[string][]ServiceNameInfo) (map[string][]container.Summary, error) {
 	ctx := context.Background()
-	containersByService := make(map[string][]types.Container)
+	containersByService := make(map[string][]container.Summary)
 
 	// Get all running containers
-	containers, err := d.dockerClient.ContainerList(ctx, container.ListOptions{
+	containers, err := d.dockerClient.ContainerList(ctx, client.ContainerListOptions{
 		All: true, // Include all containers (not just running ones)
 	})
 	if err != nil {
@@ -220,8 +221,8 @@ func (d *NamedServiceDetector) getContainersByService(serviceGroups map[string][
 
 	// Group containers by service
 	for _, serviceName := range serviceNames {
-		serviceContainers := make([]types.Container, 0)
-		for _, container := range containers {
+		serviceContainers := make([]container.Summary, 0)
+		for _, container := range containers.Items {
 			// Check if this container belongs to the service
 			// Docker Compose names containers as: <project>_<service>_<number>
 			for _, name := range container.Names {
