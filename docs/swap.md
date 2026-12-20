@@ -60,6 +60,9 @@ shop.example {
 - **A `container_name` like `shop_proxy` for the other services**, or `skip: true` for them in `dosync.yaml`. As always,
   DOSync takes a service for missing, and starts it, if no container is called `proxy` or `..._proxy`.
 
+- **The same Compose version for commands you type.** If the host has another version of Docker Compose than DOSync's
+  container, `docker compose up -d` can recreate containers though nothing changed. This is so without the swap, too.
+
 DOSync refuses the swap, says why, and touches nothing if the service has a `container_name`, a fixed host port,
 `network_mode: host`, a fixed address, a data volume without a name, Traefik labels that differ from the running ones (repeat those that come from the image), or
 a writable volume. Two copies of a database on the same files destroy it. If the app is made to share its

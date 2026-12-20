@@ -4,6 +4,9 @@
 // app behind Caddy, and Postgres. It needs Docker, the ports 5055 and 18055, and a few minutes:
 //
 //	go test -tags docker -v -timeout 20m ./test/swap
+//
+// SWAP_TEST_BASE=localrivet/dosync:v0.3.28 puts the new program into that image instead of building the Dockerfile, to
+// try it with the Docker and Compose versions of a release.
 package swap
 
 import (
@@ -238,15 +241,20 @@ func (b bench) startDosync() {
 // load sends requests all the time and counts those that do not get an answer.
 type load struct {
 	sync.Mutex
-	good   int
-	failed []string
-	seen   map[string]int
+	good    int
+	slowest time.Duration
+	failed  []string
+	seen    map[string]int
 }
 
 func (l *load) run(ctx context.Context) {
 	for ctx.Err() == nil {
+		start := time.Now()
 		body, err := get(site)
 		l.Lock()
+		if took := time.Since(start); took > l.slowest {
+			l.slowest = took
+		}
 		if err != nil {
 			l.failed = append(l.failed, time.Now().Format("15:04:05.000 ")+err.Error())
 		} else {
@@ -261,13 +269,21 @@ func (l *load) run(ctx context.Context) {
 // report fails the test if a request was lost since the last report.
 func (l *load) report(b bench) {
 	b.Helper()
+	b.until("the step has seen visitors", 30*time.Second, func() bool {
+		l.Lock()
+		defer l.Unlock()
+		return l.good >= 100
+	})
 	l.Lock()
 	defer l.Unlock()
-	b.Logf("%d requests answered %v, %d lost", l.good, l.seen, len(l.failed))
-	if len(l.failed) > 0 || l.good == 0 {
+	b.Logf("%d requests answered %v, %d lost, the slowest took %s", l.good, l.seen, len(l.failed), l.slowest.Round(time.Millisecond))
+	if l.slowest > 5*time.Second {
+		b.Errorf("a visitor waited %s", l.slowest)
+	}
+	if len(l.failed) > 0 {
 		b.Errorf("lost requests: %s", strings.Join(l.failed, "\n"))
 	}
-	l.good, l.failed, l.seen = 0, nil, map[string]int{}
+	l.good, l.slowest, l.failed, l.seen = 0, 0, nil, map[string]int{}
 }
 
 func TestSwapWithRealContainers(t *testing.T) {
@@ -293,7 +309,18 @@ func TestSwapWithRealContainers(t *testing.T) {
 	cleanup()
 	t.Cleanup(cleanup)
 
-	b.docker("build", "-q", "-t", project+"-dosync", "../..")
+	if base := os.Getenv("SWAP_TEST_BASE"); base == "" {
+		b.docker("build", "-q", "-t", project+"-dosync", "../..")
+	} else {
+		dir := t.TempDir()
+		build := exec.Command("go", "build", "-o", filepath.Join(dir, "dosync"), "../..")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+b.arch)
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM "+base+"\nCOPY dosync /app/dosync\n"), 0o644)
+		b.docker("build", "-q", "-t", project+"-dosync", dir)
+	}
 	t.Log(b.docker("run", "--rm", "--entrypoint", "docker", project+"-dosync", "compose", "version"))
 	b.docker("run", "-d", "--name", project+"_registry", "-p", "127.0.0.1:5055:80", "-e", "REGISTRY_HTTP_ADDR=:80", "registry:2")
 	b.until("registry answers", 30*time.Second, func() bool { _, err := get("http://127.0.0.1:5055/v2/"); return err == nil })
@@ -337,9 +364,10 @@ func TestSwapWithRealContainers(t *testing.T) {
 	l.report(b)
 	others()
 
-	// 2. A person runs the ordinary command afterwards: nothing may be recreated.
+	// 2. "docker compose up -d" afterwards, with the Compose version that did the swap: nothing may be recreated. (Another
+	// version can recreate any container, swapped or not.)
 	before := b.copies("app")
-	b.compose("up", "-d")
+	b.docker("exec", project+"_dosync", "docker", "compose", "-f", "/app/compose.yaml", "up", "-d", "--no-deps", "app")
 	if after := b.copies("app"); strings.Join(after, " ") != strings.Join(before, " ") {
 		t.Error("docker compose up -d recreated the app after a swap")
 	}
