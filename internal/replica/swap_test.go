@@ -54,7 +54,7 @@ func newFake(t *testing.T, extra string) (*fakeDocker, Swap) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
-	f := &fakeDocker{t: t, file: filepath.Join(dir, "compose.yaml"), next: 1, networks: "shop_default",
+	f := &fakeDocker{t: t, file: filepath.Join(dir, "compose.yaml"), next: 1, networks: "shop_default\nshop_back",
 		fail: map[string]error{}, on: map[string]func(){}, now: time.Unix(0, 0)}
 	f.health = func(c *fakeContainer) {
 		if c.checks >= 3 {
@@ -156,11 +156,9 @@ func (f *fakeDocker) resolve(file string) (string, error) {
 			svc["networks"] = map[string]any{"default": nil}
 		}
 	}
-	if doc["networks"] == nil {
-		doc["networks"] = map[string]any{"default": map[string]any{"name": "shop_default"}}
-	}
+	doc["networks"] = map[string]any{"default": map[string]any{"name": "shop_default"}, "back": map[string]any{"name": "shop_back"}}
 	out, err := json.Marshal(doc)
-	return string(out), err
+	return strings.ReplaceAll(string(out), "$", "$$"), err // as Compose does
 }
 
 func (f *fakeDocker) run(args ...string) (string, error) {
@@ -204,7 +202,8 @@ func (f *fakeDocker) run(args ...string) (string, error) {
 		if err := yaml.Unmarshal([]byte(strings.ReplaceAll(string(override), "!override", "")), &map[string]any{}); err != nil {
 			f.t.Errorf("override is not YAML: %v\n%s", err, override)
 		}
-		if f.drifted && !strings.Contains(string(override), `external: true`) {
+		// "back" is used by the database only, and Compose checks it all the same.
+		if f.drifted && strings.Count(string(override), `external: true`) < 2 {
 			for _, c := range f.containers { // what Compose does to create the network anew
 				if c.service == "app" {
 					c.status = "exited"
@@ -438,6 +437,8 @@ func TestSwapRefusesWhatCannotRunTwice(t *testing.T) {
 		"labels: {dosync.swap.drain: -5s}":                               "not a duration",
 		"deploy: {replicas: 0}":                                          "at least one copy",
 		"deploy: {mode: global}":                                         "at least one copy",
+		"mac_address: 02:42:ac:11:00:05":                                 "mac_address",
+		"volumes_from: [app_db]":                                         "share the volumes of app_db",
 		"networks: {default: {ipv4_address: 10.0.0.5}}":                  "fixed address",
 		"volumes: [{type: volume, source: data, target: /data}]":         "two copies would write to /data",
 		"volumes: [{type: bind, source: /srv, target: /srv}]":            "two copies would write to /srv",
@@ -455,7 +456,11 @@ func TestSwapRefusesWhatCannotRunTwice(t *testing.T) {
 		_, s := newFake(t, extra)
 		must(t, true)(s.Update("v2"))
 	}
-	f, s := newFake(t, "")
+	f, s := newFake(t, "labels: {traefik.http.middlewares.a.basicauth.users: 'bob:$apr1$x$y', dosync.swap.drain: '\"5s\"'}")
+	f.containers[0].labels = map[string]string{"traefik.http.middlewares.a.basicauth.users": "bob:$apr1$x$y", "other": "x"}
+	must(t, true)(s.Update("v2"))
+	f.expect("pull v2, start v2, drain 5s, write v2, stop v1, rm v1", "v2", "v2")
+	f, s = newFake(t, "")
 	f.containers[0].mounts = `[{"Type":"volume","Name":"` + strings.Repeat("0a", 32) + `","Destination":"/data"}]`
 	refused(t, "without a name")(s.Update("v2"))
 	f.expect("", "v1", "v1")
@@ -517,7 +522,7 @@ func TestSwapWithEditedNetworkKeepsOldRunning(t *testing.T) {
 	f.expect("pull v2, start v2, drain 10s, write v2, stop v1, rm v1", "v2", "v2")
 	// If Compose stops the old one all the same, it is started again and said.
 	f, s = newFake(t, "")
-	f.drifted, f.networks = true, "shop_default_2"
+	f.drifted, f.networks = true, "shop_default"
 	refused(t, "the old version keeps running")(s.Update("v2"))
 	f.expect("pull v2, restart v1", "v1", "v1")
 }
@@ -601,6 +606,8 @@ func TestSettle(t *testing.T) {
 		"both bad":                               {"running unhealthy", "running unhealthy", "v2", "", "v1 v2", false},
 		"stopped leftover":                       {"running healthy", "exited healthy", "v1", "rm v2", "v1", false},
 		"old version without healthcheck counts": {"running none", "running healthy", "v1", "stop v2, rm v2", "v1", false},
+		"right one stopped, other one bad":       {"exited healthy", "running unhealthy", "v1", "restart v1", "v1 v2", false},
+		"right one stopped, other one crashing":  {"exited healthy", "restarting starting", "v1", "restart v1", "v1", false},
 		"nothing left behind":                    {"running healthy", "", "v1", "", "v1", false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -704,6 +711,27 @@ func TestSwapAnyCommandFailsOnce(t *testing.T) {
 		if f.tags("app") != "v2" || !strings.Contains(f.read(), "app:v2") {
 			t.Errorf("command %d failed once: runs %q\n%s", step, f.tags("app"), f.read())
 		}
+	}
+}
+
+// The only copy that runs is a leftover that never proved itself: it must not become the recorded version.
+func TestUnprovenLeftoverIsNotRecorded(t *testing.T) {
+	f, s := newFake(t, "")
+	f.health = func(*fakeContainer) {}
+	f.containers[0].status = "exited"
+	f.add("app", "v2", "starting")
+	if _, err := s.Update("v2"); !errors.Is(err, ErrStarting) {
+		t.Fatal(err)
+	}
+	f.expect("", "v2", "v1")
+	f.containers[2].health = "unhealthy"
+	for round := 0; round < 3; round++ {
+		if s.Settle() == nil {
+			s.Update("v2")
+		}
+	}
+	if f.tags("app") != "v1" || !strings.Contains(f.read(), "app:v1") {
+		t.Errorf("runs %q\n%s", f.tags("app"), f.read())
 	}
 }
 

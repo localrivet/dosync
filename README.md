@@ -27,6 +27,8 @@
 - **Deployment strategies**: one-at-a-time, percentage, blue-green, canary
 - **Automatic rollback** on health check failures with full history
 
+- **Swap without a gap** (opt-in, per service): the new version starts beside the old one, which stops only when the new one is healthy. See [docs/swap.md](docs/swap.md)
+
 ### Registry & Version Control
 - **All major container registries**: Docker Hub, GHCR, GCR, ACR, ECR, Harbor, Quay, DOCR, custom
 - **Advanced tag policies**: semantic versioning, numerical ordering, regex filters

@@ -103,6 +103,8 @@ type resolvedService struct {
 	Platform      string            `json:"platform"`
 	ContainerName string            `json:"container_name"`
 	NetworkMode   string            `json:"network_mode"`
+	MacAddress    string            `json:"mac_address"`
+	VolumesFrom   []string          `json:"volumes_from"`
 	Labels        map[string]string `json:"labels"`
 	Scale         *int              `json:"scale"`
 	Deploy        struct {
@@ -183,6 +185,15 @@ func (s Swap) Settle() error {
 			other = append(other, c)
 		}
 	}
+	if count(all, copyOf.good) == 0 && count(right, copyOf.alive) == 0 {
+		for _, c := range right {
+			s.log("nothing serves; starting the stopped copy of %s", p.tag)
+			if _, err := runDocker("start", c.id); err != nil {
+				s.log("Warning: %v", err)
+			}
+		}
+		return nil
+	}
 	switch {
 	case len(other) == 0:
 		return nil
@@ -209,10 +220,15 @@ func (s Swap) Update(tag string) (bool, error) {
 		return false, err
 	}
 	if n := count(old, copyOf.alive); n > 0 && n == count(old, func(c copyOf) bool { return c.alive() && c.tag == tag }) {
-		if p.tag != tag {
+		switch {
+		case p.tag == tag:
+			return false, nil
+		case count(old, copyOf.good) > 0:
 			return false, s.writeTag(p, tag)
+		case count(old, copyOf.starting) > 0:
+			return false, ErrStarting
 		}
-		return false, nil
+		// It runs, but it never proved itself: left over from a swap that was interrupted.
 	}
 	if knownBad[p.project+"/"+s.Service] == tag+p.settings {
 		return false, ErrKnownBad
@@ -291,7 +307,7 @@ func (s Swap) Update(tag string) (bool, error) {
 // swapDependency looks for the copies of a service that has the swap label. One healthy copy is enough.
 func swapDependency(service, project string) (found, healthy bool, status string) {
 	out, err := runDocker("ps", "-q", "--no-trunc",
-		"--filter", "label="+SwapLabel+"=true",
+		"--filter", "label="+SwapLabel,
 		"--filter", "label=com.docker.compose.project="+project,
 		"--filter", "label=com.docker.compose.service="+service)
 	if err != nil {
@@ -361,6 +377,11 @@ func (s Swap) plan() (plan, error) {
 	if p.copies < 1 || p.Deploy.Mode != "" && p.Deploy.Mode != "replicated" {
 		return plan{}, s.refuse("it must run at least one copy in the normal mode")
 	}
+	for label, v := range p.Labels {
+		if strings.HasPrefix(label, SwapLabel) { // - dosync.swap="true" in a list keeps its quotes
+			p.Labels[label] = strings.Trim(v, `"`)
+		}
+	}
 	for label, to := range map[string]*time.Duration{SwapTimeoutLabel: &p.timeout, SwapDrainLabel: &p.drain} {
 		if v := p.Labels[label]; v != "" {
 			if *to, err = time.ParseDuration(v); err != nil || *to < 0 {
@@ -369,8 +390,14 @@ func (s Swap) plan() (plan, error) {
 		}
 	}
 	for key := range p.Networks {
-		if p.networks[key] = file.Networks[key].Name; p.networks[key] == "" {
+		if file.Networks[key].Name == "" {
 			return plan{}, s.refuse("the name of network %s is not known", key)
+		}
+	}
+	// All of them: Compose also looks at the networks of the services this one depends on.
+	for key, n := range file.Networks {
+		if n.Name != "" {
+			p.networks[key] = n.Name
 		}
 	}
 	return p, nil
@@ -389,10 +416,16 @@ func (s Swap) canRunTwice(p plan, old []copyOf) error {
 			return s.refuse("port %s of the host can only be used once; publish it from a proxy in front instead", port.Published)
 		}
 	}
+	if p.MacAddress != "" {
+		return s.refuse("its mac_address can only be used once")
+	}
 	for name, n := range p.Networks {
 		if n != nil && n.IPv4+n.IPv6+n.MAC != "" {
 			return s.refuse("its fixed address in network %s can only be used once", name)
 		}
+	}
+	if len(p.VolumesFrom) > 0 && p.Labels[SwapSharedLabel] != "true" {
+		return s.refuse("two copies would share the volumes of %s; set %s=true if the app is made for that", p.VolumesFrom[0], SwapSharedLabel)
 	}
 	for _, v := range p.Volumes {
 		if v.Type == "tmpfs" || v.ReadOnly || p.Labels[SwapSharedLabel] == "true" {
@@ -466,9 +499,10 @@ func (s Swap) resolve(project string, files ...string) (resolvedFile, error) {
 	var file resolvedFile
 	out, err := runDocker(append(s.compose(project, files...), "config", "--format", "json")...)
 	if err != nil {
-		return file, err
+		return file, fmt.Errorf("the compose file cannot be read from inside DOSync; every env_file in it must be mounted there too: %w", err)
 	}
-	if err := json.Unmarshal([]byte(out), &file); err != nil {
+	// Compose doubles every $ in its answer.
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(out, "$$", "$")), &file); err != nil {
 		return file, fmt.Errorf("cannot read the resolved compose file: %w", err)
 	}
 	return file, nil
@@ -512,10 +546,15 @@ func (s Swap) removeDead(all []copyOf) ([]copyOf, error) {
 // startFirst is for a service of which nothing runs, so there is nothing to protect.
 func (s Swap) startFirst(p plan, tag string) (bool, error) {
 	s.log("no copy is running; starting %s", tag)
+	override, err := s.writeOverride(p, tag)
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(override)
 	if err := s.writeTag(p, tag); err != nil {
 		return false, err
 	}
-	_, err := runDocker(append(s.compose(p.project, s.FilePath), "up", "-d", "--no-deps", s.Service)...)
+	_, err = runDocker(append(s.compose(p.project, s.FilePath, override), "up", "-d", "--no-deps", s.Service)...)
 	return err == nil, err
 }
 
