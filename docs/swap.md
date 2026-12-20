@@ -31,6 +31,8 @@ services:
 
   proxy: # holds the ports, because two copies of app cannot
     image: caddy:2-alpine
+    container_name: shop_proxy # see below
+    volumes: ["/srv/shop/Caddyfile:/etc/caddy/Caddyfile:ro"] # the full path on the host
     ports: ["80:80", "443:443"]
     labels: ["dosync.skip=true"]
 ```
@@ -55,8 +57,11 @@ shop.example {
 - **Memory for two copies** for a short time.
 - **Every `env_file` in the compose file mounted into DOSync's container** at the same path, also those of other services.
 
+- **A `container_name` like `shop_proxy` for the other services**, or `skip: true` for them in `dosync.yaml`. As always,
+  DOSync takes a service for missing, and starts it, if no container is called `proxy` or `..._proxy`.
+
 DOSync refuses the swap, says why, and touches nothing if the service has a `container_name`, a fixed host port,
-`network_mode: host`, a fixed address, a data volume without a name, Traefik labels that were edited but not applied, or
+`network_mode: host`, a fixed address, a data volume without a name, Traefik labels that differ from the running ones (repeat those that come from the image), or
 a writable volume. Two copies of a database on the same files destroy it. If the app is made to share its
 volume, for example a folder with uploads, say so with `dosync.swap.shared-volumes=true`.
 

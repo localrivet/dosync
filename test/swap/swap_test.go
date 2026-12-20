@@ -45,9 +45,9 @@ func main() {
 		return
 	}
 	if broken != "" { fmt.Println("cannot start: broken on purpose"); select {} }
-	time.Sleep(2 * time.Second)
+	time.Sleep(12 * time.Second) // longer than the proxy waits, so a gap shows up as lost requests
 	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, version) })
-	http.HandleFunc("/slow", func(w http.ResponseWriter, _ *http.Request) { time.Sleep(15 * time.Second); fmt.Fprint(w, "done by "+version) })
+	http.HandleFunc("/slow", func(w http.ResponseWriter, _ *http.Request) { time.Sleep(22 * time.Second); fmt.Fprint(w, "done by "+version) })
 	srv := &http.Server{Addr: ":8080"}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
@@ -73,7 +73,7 @@ services:
     image: localhost:5055/127.0.0.1/swaptest:main-1
     depends_on: {db: {condition: service_healthy}}
     stop_grace_period: 30s
-    healthcheck: {test: [CMD, /app, check], interval: 1s, timeout: 2s, retries: 8}
+    healthcheck: {test: [CMD, /app, check], interval: 1s, timeout: 2s, retries: 8, start_period: 20s}
     labels:
       dosync.swap: "true"
       dosync.swap.drain: 4s
@@ -231,7 +231,7 @@ func (b bench) startDosync() {
 		"-v", "/var/run/docker.sock:/var/run/docker.sock",
 		"-v", filepath.Join(b.dir, "compose.yaml")+":/app/compose.yaml",
 		"-v", filepath.Join(b.dir, "dosync.yaml")+":/app/dosync.yaml:ro",
-		"-e", "SYNC_INTERVAL=3s", "-e", "CHECK_INTERVAL=1m", "-e", "VERBOSE=true", "-e", "SYNC_ROLLING_UPDATE=false",
+		"-v", filepath.Join(b.dir, "docker")+":/usr/local/bin/docker:ro", "-e", "CHECK_INTERVAL=3s", "-e", "VERBOSE=true", "-e", "SYNC_ROLLING_UPDATE=false",
 		project+"-dosync")
 }
 
@@ -277,10 +277,19 @@ func TestSwapWithRealContainers(t *testing.T) {
 		exec.Command("docker", "rm", "-f", "-v", project+"_dosync").Run()
 		exec.Command("docker", "compose", "-f", filepath.Join(b.dir, "compose.yaml"), "down", "-v", "-t", "1").Run()
 		exec.Command("docker", "rm", "-f", "-v", project+"_registry").Run()
+		for i := 1; i <= 5; i++ {
+			exec.Command("docker", "rmi", fmt.Sprintf("%s:main-%d", repo, i), fmt.Sprintf("%s:main-%d", listing, i)).Run()
+		}
+		exec.Command("docker", "rmi", project+"-dosync").Run()
 	}
 	b.put("compose.yaml", composeFile)
 	b.put("Caddyfile", caddyfile)
 	b.put("dosync.yaml", dosyncYaml)
+	// DOSync deletes all unused images after an update. On this machine it must not.
+	b.put("docker", "#!/bin/sh\n[ \"$1 $2\" = \"image prune\" ] && exit 0\nexec /usr/bin/docker \"$@\"\n")
+	if err := os.Chmod(filepath.Join(b.dir, "docker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cleanup()
 	t.Cleanup(cleanup)
 
@@ -316,7 +325,7 @@ func TestSwapWithRealContainers(t *testing.T) {
 
 	// 1. A good version, while a request is running that takes longer than the whole swap.
 	b.release("main-2", false)
-	b.until("two versions side by side", time.Minute, func() bool { return len(b.copies("app")) == 2 })
+	b.until("two versions side by side", 2*time.Minute, func() bool { return len(b.copies("app")) == 2 })
 	slow := make(chan string, 1)
 	go func() { out, err := get(site + "/slow"); slow <- fmt.Sprint(out, err) }()
 	b.until("main-2 runs alone", 2*time.Minute, b.settled("main-2"))
@@ -347,7 +356,10 @@ func TestSwapWithRealContainers(t *testing.T) {
 	if n := strings.Count(b.docker("logs", project+"_dosync"), "starting main-3 beside"); n != 1 {
 		t.Errorf("main-3 was started %d times", n)
 	}
-	if _, has := l.seen["main-3"]; has {
+	l.Lock()
+	_, has := l.seen["main-3"]
+	l.Unlock()
+	if has {
 		t.Error("main-3 answered a visitor")
 	}
 	l.report(b)
@@ -356,13 +368,14 @@ func TestSwapWithRealContainers(t *testing.T) {
 	// 4. Networks were edited, also the one only the database uses. Compose on its own would stop the old version.
 	b.put("compose.yaml", strings.NewReplacer("default: {}", "default: {labels: {edited: yes-1}}", "back: {}", "back: {labels: {edited: yes-2}}").Replace(b.file()))
 	b.release("main-4", false)
+	b.until("two versions side by side", 2*time.Minute, func() bool { return len(b.copies("app")) == 2 })
 	b.until("main-4 runs alone", 2*time.Minute, b.settled("main-4"))
 	l.report(b)
 	others()
 
 	// 5. DOSync is killed in the middle and comes back.
 	b.release("main-5", false)
-	b.until("two versions side by side", time.Minute, func() bool { return len(b.copies("app")) == 2 })
+	b.until("two versions side by side", 2*time.Minute, func() bool { return len(b.copies("app")) == 2 })
 	b.docker("kill", project+"_dosync")
 	b.docker("rm", project+"_dosync")
 	time.Sleep(5 * time.Second)

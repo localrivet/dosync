@@ -200,8 +200,8 @@ func (s Swap) Settle() error {
 	case count(right, copyOf.good) > 0:
 		s.log("removing %d container(s) of another version that an earlier round left behind", len(other))
 		return s.remove(other)
-	case count(right, copyOf.starting) > 0:
-		return ErrStarting
+	case count(right, func(c copyOf) bool { return c.starting() && !c.restarted }) > 0:
+		return ErrStarting // one that crashes and comes back is "starting" for ever, so it is not waited for
 	case count(right, copyOf.alive) > 0 && count(other, copyOf.good) > 0:
 		s.log("%s from the compose file is not healthy, another version is; keeping that one", p.tag)
 		return s.remove(right)
@@ -453,7 +453,8 @@ func (s Swap) canRunTwice(p plan, old []copyOf) error {
 			return err
 		}
 		if !sameTraefik(labels, p.Labels) {
-			return s.refuse("its traefik labels were changed; apply them first with: docker compose up -d %s", s.Service)
+			return s.refuse("its traefik labels differ from the compose file. Apply them first with: docker compose up -d %s. "+
+				"If a label comes from the image, repeat it in the compose file", s.Service)
 		}
 	}
 	return nil

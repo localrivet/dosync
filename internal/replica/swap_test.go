@@ -627,6 +627,28 @@ func TestSettle(t *testing.T) {
 	}
 }
 
+// A copy that crashes after a while and comes back is "starting" each time Docker is asked.
+func TestSettleDoesNotWaitForACrashLoop(t *testing.T) {
+	for _, v2 := range []string{"healthy", "unhealthy"} {
+		f, s := newFake(t, "")
+		f.health = func(c *fakeContainer) {
+			if c.tag == "v3" {
+				c.health = "healthy"
+			}
+		}
+		f.containers[0].health, f.containers[0].restarts = "starting", 7
+		f.add("app", "v2", v2)
+		for round := 0; round < 3; round++ {
+			if s.Settle() == nil {
+				s.Update("v3")
+			}
+		}
+		if f.tags("app") != "v3" {
+			t.Errorf("v2 %s: v3 was not deployed, runs %q", v2, f.tags("app"))
+		}
+	}
+}
+
 // Whatever moment DOSync is killed at, the next rounds end with one good version, and something runs all the time.
 func TestSwapKilledAnywhere(t *testing.T) {
 	type killed struct{}
