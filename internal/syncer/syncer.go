@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -173,16 +174,16 @@ func newSwap(serviceName, filePath string, verbose bool, envFilePath string) rep
 // isRunning says whether a service runs. The containers of a service with the swap label have Compose's own names
 // (project-app-2), which isServiceRunning does not know, so Docker is asked by label. If it cannot say, the service
 // is left alone.
-func isRunning(serviceName string, service Service, runningContainers []string, filePath string, verbose bool) bool {
+func isRunning(serviceName string, service Service, running []runningContainer, projects []string, anyProject bool, filePath string, verbose bool) bool {
 	if !service.Labels.ShouldSwap() {
-		return isServiceRunning(serviceName, runningContainers)
+		return hasRunningContainer(serviceName, running, projects, anyProject)
 	}
-	running, err := newSwap(serviceName, filePath, verbose, "").Running()
+	swapRunning, err := newSwap(serviceName, filePath, verbose, "").Running()
 	if err != nil {
 		logVerbose(verbose, fmt.Sprintf("SWAP %s: %v", serviceName, err), true)
 		return true
 	}
-	return running
+	return swapRunning
 }
 
 // DOTagResponse is the DigitalOcean API response for image tags.
@@ -483,6 +484,8 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 		return
 	}
 
+	projects, anyProject := composeProjects(composeFile, filePath)
+
 	// Check each service in compose file
 	for serviceName, service := range compose.Services {
 		// Skip services without images (build-only services)
@@ -498,7 +501,7 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 		}
 
 		// Check if service is already running
-		if isRunning(serviceName, service, runningServices, filePath, verbose) {
+		if isRunning(serviceName, service, runningServices, projects, anyProject, filePath, verbose) {
 			continue
 		}
 
@@ -533,9 +536,17 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 	}
 }
 
-// getRunningServices returns a list of running container names
-func getRunningServices() ([]string, error) {
-	cmd := exec.Command("docker", "ps", "--format", "{{.Names}}")
+// runningContainer is a running container, with the project and service Docker Compose noted on it ("" if it did not
+// come from Compose).
+type runningContainer struct {
+	name, project, service string
+}
+
+// getRunningServices returns the running containers. One-off containers (docker compose run) are left out of the
+// service names, because they do not stand in for the service.
+func getRunningServices() ([]runningContainer, error) {
+	cmd := exec.Command("docker", "ps", "--format", `{{.Names}}|{{.Label "com.docker.compose.project"}}|`+
+		`{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}`)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 
@@ -544,12 +555,73 @@ func getRunningServices() ([]string, error) {
 		return nil, fmt.Errorf("failed to list running containers: %w", err)
 	}
 
-	output := strings.TrimSpace(stdout.String())
-	if output == "" {
-		return []string{}, nil
-	}
+	return parseRunningContainers(stdout.String()), nil
+}
 
-	return strings.Split(output, "\n"), nil
+func parseRunningContainers(output string) []runningContainer {
+	var containers []runningContainer
+	for _, line := range strings.Split(output, "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		fields := append(strings.Split(line, "|"), "", "", "")
+		c := runningContainer{name: fields[0], project: fields[1], service: fields[2]}
+		if strings.EqualFold(fields[3], "true") {
+			c.service = ""
+		}
+		containers = append(containers, c)
+	}
+	return containers
+}
+
+// composeProjects says which Compose projects the services of the compose file can belong to: the project the file
+// resolves to, and the one DOSync's own container belongs to. The second matters when the file has no name: Compose
+// then takes the folder's name, which is not the same inside DOSync's container as on the host. If that cannot be
+// found out either, any is true: a service of that name in any project counts, because a missed start is easy to
+// see and to put right, and a second copy of a database is not.
+func composeProjects(resolved []byte, filePath string) (projects []string, any bool) {
+	if name := extractProjectNameFromComposeContent(resolved); name != "" {
+		projects = append(projects, name)
+	}
+	if own := ownProject(); own != "" {
+		return append(projects, own), false
+	}
+	raw, err := os.ReadFile(filePath)
+	named := err == nil && topLevelName.Match(raw)
+	return projects, !named && os.Getenv("COMPOSE_PROJECT_NAME") == ""
+}
+
+var topLevelName = regexp.MustCompile(`(?m)^name:\s*\S`)
+
+// ownProject returns the Compose project of the container DOSync runs in, or "". Docker uses the container's ID as
+// its host name unless told otherwise.
+var ownProject = func() string {
+	host, err := os.Hostname()
+	if err != nil || !containerID.MatchString(host) {
+		return ""
+	}
+	out, err := exec.Command("docker", "inspect", "--format",
+		`{{index .Config.Labels "com.docker.compose.project"}}`, host).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// containerID matches the short ID of a container or an image.
+var containerID = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// hasRunningContainer says whether one of the running containers is the service: by the name DOSync has always
+// looked for, or by the labels Docker Compose puts on its containers, whatever they are called.
+func hasRunningContainer(serviceName string, running []runningContainer, projects []string, any bool) bool {
+	names := make([]string, 0, len(running))
+	for _, c := range running {
+		names = append(names, c.name)
+		if c.service == serviceName && (any || slices.Contains(projects, c.project)) {
+			return true
+		}
+	}
+	return isServiceRunning(serviceName, names)
 }
 
 // isServiceRunning checks if a service has any running containers
@@ -615,6 +687,7 @@ func reconcileStoppedContainers(filePath string, verbose bool, envFilePath strin
 		return
 	}
 
+	projects, anyProject := composeProjects(composeFile, filePath)
 	for serviceName, service := range compose.Services {
 		// Skip services without images (build-only services)
 		if service.Image == "" {
@@ -629,7 +702,7 @@ func reconcileStoppedContainers(filePath string, verbose bool, envFilePath strin
 		}
 
 		// Check if service is running
-		if isRunning(serviceName, service, runningServices, filePath, verbose) {
+		if isRunning(serviceName, service, runningServices, projects, anyProject, filePath, verbose) {
 			continue
 		}
 
@@ -807,6 +880,11 @@ func getActualRunningImageTag(serviceName string) (string, error) {
 	lines := strings.Split(output, "\n")
 	if len(lines) > 0 {
 		image := strings.TrimSpace(lines[0])
+		// When the tag was removed while the container runs, Docker shows the image's ID. That says nothing about
+		// the version, and taking it for "latest" would restart the service on every check.
+		if containerID.MatchString(image) {
+			return "", fmt.Errorf("the image of service %s has no tag any more", serviceName)
+		}
 		return extractTagFromImage(image), nil
 	}
 

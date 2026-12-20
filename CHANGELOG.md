@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Swap** (off unless you ask for it): with the label `dosync.swap=true` the new version starts beside the old one, and the old one stops once the new one is healthy. See `docs/swap.md`.
+- `dosync.skip` label, per service.
+
+### Changed
+- Go and all packages are current, except `Masterminds/semver`, which stays at v3.3.1 on purpose: later versions choose other tags (`24.04`, `2024.01.05`, pre-releases in ranges), so existing installations would be given another image.
+
+### Fixed
+- Services are recognised by Docker Compose's own labels as well as by container name. Before, a running `shop-db-1` was taken for missing: DOSync ran `docker compose up` for it, which could recreate it with relative folders resolved inside DOSync's container, start a second copy of the stack, or stop DOSync itself.
+- Rolling updates work on Docker 19.03 to 26 (API 1.40 to 1.46). They always failed there.
+- A service is no longer restarted on every check when its image tag was removed while it runs.
+
+### Before you upgrade
+- **Docker 24 or older**: the released image's Docker tools could not talk to these versions, so two documented steps never ran and now do. A service that is in the compose file but stopped is started again, and unused images are deleted after an update. Set `skip: true` for a service that must stay stopped. With `SYNC_ROLLING_UPDATE=true`, updates that were held back arrive at once.
+- Give the compose file a top-level `name:`, and use absolute paths for folders. DOSync runs Compose from inside its container, where `./data` is another folder than on the host.
+- A hand edit to the compose file (other than the image tag) no longer reaches a running container by accident through the bug fixed above. Run `docker compose up -d` yourself, as before for services with a `container_name`.
+- `dosync.skip` labels had no effect in v0.3.28. `dosync.skip=true` now stops updates, and `dosync.skip=false` wins over `skip: true` in `dosync.yaml`.
+- `DOCKER_AUTH_CONFIG`, if set for DOSync, is now used before `config.json`.
+- A registry mirror that rewrites answers must keep `https` and the registry's own host name in them.
+- Building from source needs Go 1.26, and macOS 13 on a Mac.
+
 ## [v0.3.27] - 2026-01-11
 
 ### Added

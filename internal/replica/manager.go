@@ -177,7 +177,7 @@ func (rm *ReplicaManager) UpdateReplica(r *Replica, newImageTag string) error {
 
 	// After successful update, fetch the new container ID
 	// The rolling update created a new container, so we need to refresh the replica info
-	cli, err := client.New(client.FromEnv)
+	cli, err := NewCompatibleDockerClient()
 	if err != nil {
 		return fmt.Errorf("failed to create Docker client: %w", err)
 	}
@@ -235,7 +235,7 @@ func (rm *ReplicaManager) RollbackReplica(r *Replica) error {
 	r.PreviousImageTag = ""
 
 	// After successful rollback, fetch the new container ID
-	cli, err := client.New(client.FromEnv)
+	cli, err := NewCompatibleDockerClient()
 	if err != nil {
 		return fmt.Errorf("failed to create Docker client for rollback: %w", err)
 	}

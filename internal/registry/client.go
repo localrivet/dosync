@@ -110,7 +110,7 @@ func (c *registryClient) getRemoteOption() remote.Option {
 func (c *registryClient) GetTags(repository string) ([]string, error) {
 	// Parse the repository reference
 	// This automatically detects the registry from the repository format
-	repo, err := name.NewRepository(repository)
+	repo, err := name.NewRepository(repository, nameOptions(repository)...)
 	if err != nil {
 		return nil, fmt.Errorf("invalid repository format '%s': %w", repository, err)
 	}
@@ -131,7 +131,7 @@ func (c *registryClient) GetTags(repository string) ([]string, error) {
 // GetManifest retrieves the manifest for a specific image tag
 func (c *registryClient) GetManifest(repository, tag string) ([]byte, error) {
 	// Parse the full image reference (repository + tag)
-	ref, err := name.ParseReference(fmt.Sprintf("%s:%s", repository, tag))
+	ref, err := name.ParseReference(fmt.Sprintf("%s:%s", repository, tag), nameOptions(repository)...)
 	if err != nil {
 		return nil, fmt.Errorf("invalid image reference '%s:%s': %w", repository, tag, err)
 	}
@@ -172,4 +172,15 @@ func ParseRepositoryParts(repository string) RepositoryParts {
 	}
 
 	return parts
+}
+
+// nameOptions allows plain HTTP for registries on a .local host, as the registry library did up to version 0.20.
+// HTTPS is still tried first.
+func nameOptions(repository string) []name.Option {
+	host, _, _ := strings.Cut(repository, "/")
+	host, _, _ = strings.Cut(host, ":")
+	if strings.HasSuffix(host, ".local") {
+		return []name.Option{name.Insecure}
+	}
+	return nil
 }

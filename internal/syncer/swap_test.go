@@ -19,16 +19,16 @@ func TestOnlyTheLabelTurnsSwapOn(t *testing.T) {
 	}
 }
 
-// Without the label a service is judged by container names alone, as always. With it, names do not count.
+// Without the swap label the container names DOSync always knew still count. With it, names do not.
 func TestIsRunning(t *testing.T) {
-	names := []string{"shop_app", "other_web"}
+	names := []runningContainer{{name: "shop_app"}, {name: "other_web"}}
 	file := filepath.Join(t.TempDir(), "compose.yaml")
-	if !isRunning("app", Service{}, names, "/does/not/exist", false) || isRunning("db", Service{}, names, "/does/not/exist", false) {
+	if !isRunning("app", Service{}, names, nil, false, "/does/not/exist", false) || isRunning("db", Service{}, names, nil, false, "/does/not/exist", false) {
 		t.Error("a service without the label is judged differently than before")
 	}
 	// No name: in the file, so it cannot be known: leave the service alone rather than start a second one.
 	os.WriteFile(file, []byte("services:\n  web:\n    image: a:v1\n"), 0o644)
-	if !isRunning("web", Service{Labels: ServiceLabels{"dosync.swap": "true"}}, nil, file, false) {
+	if !isRunning("web", Service{Labels: ServiceLabels{"dosync.swap": "true"}}, nil, nil, false, file, false) {
 		t.Error("a service that cannot be judged must be left alone")
 	}
 }

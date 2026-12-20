@@ -38,7 +38,11 @@ func NewDockerHealthChecker(config HealthCheckConfig) (*DockerHealthChecker, err
 	}
 
 	// Create the Docker client
-	dockerClient, err := client.New(client.FromEnv)
+	dockerClient, err := replica.NewCompatibleDockerClient()
+	if err != nil {
+		// Docker does not answer right now; the checks will say so.
+		dockerClient, err = client.New(client.FromEnv)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
 	}

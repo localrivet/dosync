@@ -3,6 +3,8 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"os/user"
+	"path/filepath"
 
 	"dosync/internal/config"
 
@@ -68,9 +70,26 @@ are always running the latest image versions.`,
 }
 
 func Execute() {
+	findDockerLogin()
 	err := rootCmd.Execute()
 	if err != nil {
 		os.Exit(1)
+	}
+}
+
+// findDockerLogin points to the user's Docker login when HOME is not set, as in a systemd unit without User=. The
+// registry library used to look up the home folder itself. HOME stays unset, because a compose file may use it.
+func findDockerLogin() {
+	if os.Getenv("HOME") != "" || os.Getenv("DOCKER_CONFIG") != "" {
+		return
+	}
+	u, err := user.Current()
+	if err != nil || u.HomeDir == "" {
+		return
+	}
+	dir := filepath.Join(u.HomeDir, ".docker")
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); err == nil {
+		os.Setenv("DOCKER_CONFIG", dir)
 	}
 }
 
