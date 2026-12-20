@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"dosync/internal/config"
 	"dosync/internal/registry"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -144,6 +145,55 @@ func (s ServiceLabels) HasSkipLabel() bool {
 	}
 	_, exists := s["dosync.skip"]
 	return exists
+}
+
+// ShouldSwap returns true if the service has the label dosync.swap=true
+func (s ServiceLabels) ShouldSwap() bool {
+	return s[replica.SwapLabel] == "true"
+}
+
+// failedSwaps remembers, per service, the version that never became healthy. It is not started again every round;
+// a newer version, or a restart of DOSync, gets a new try.
+var failedSwaps = map[string]string{}
+
+func swapService(serviceName, tag, filePath string, verbose bool, envFilePath string, auth *replica.RegistryAuth) {
+	if failedSwaps[serviceName] == tag {
+		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was not healthy before, waiting for a newer version", serviceName, tag), true)
+		return
+	}
+	swapped, err := newSwap(serviceName, filePath, verbose, envFilePath, auth).Update(tag)
+	switch {
+	case errors.Is(err, replica.ErrUnhealthy):
+		failedSwaps[serviceName] = tag
+		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was NOT deployed: %v", serviceName, tag, err), true)
+	case err != nil:
+		logVerbose(verbose, fmt.Sprintf("SWAP %s: %s was NOT deployed, trying again next round: %v", serviceName, tag, err), true)
+	case swapped:
+		removeUnusedDockerImages(verbose)
+	default:
+		logVerbose(verbose, fmt.Sprintf("Service %s is already running the latest tag: %s", serviceName, tag))
+	}
+}
+
+func newSwap(serviceName, filePath string, verbose bool, envFilePath string, auth *replica.RegistryAuth) replica.Swap {
+	return replica.Swap{
+		Service: serviceName, FilePath: filePath, EnvFilePath: envFilePath, Verbose: verbose, Auth: auth,
+		WriteTag: func(tag string) error { return updateComposeFileImageTag(filePath, serviceName, tag) },
+	}
+}
+
+// swapRunning says whether a service with the swap label runs. Its containers have Compose's own names
+// (project-app-2), which isServiceRunning does not know. If Docker cannot say, the service is left alone.
+func swapRunning(serviceName string, service Service, filePath string, verbose bool) bool {
+	if !service.Labels.ShouldSwap() {
+		return false
+	}
+	running, err := newSwap(serviceName, filePath, verbose, "", nil).Running()
+	if err != nil {
+		logVerbose(verbose, fmt.Sprintf("SWAP %s: %v", serviceName, err), true)
+		return true
+	}
+	return running
 }
 
 // DOTagResponse is the DigitalOcean API response for image tags.
@@ -341,6 +391,14 @@ func checkAndUpdateServices(filePath string, verbose bool, envFilePath string) {
 			continue
 		}
 		logVerbose(verbose, fmt.Sprintf("Selected tag: %s (imagePolicy: %+v)", selectedTag, imagePolicy), true)
+
+		// A service that asks for it gets the new version started beside the old one. Everything below is the
+		// ordinary update.
+		if service.Labels.ShouldSwap() {
+			swapService(serviceName, selectedTag, filePath, verbose, envFilePath, createRegistryAuth(info.Type, cfg))
+			continue
+		}
+
 		currentImageTag := extractTagFromImage(service.Image)
 
 		// CRITICAL: Check actual running containers, not just compose file
@@ -441,7 +499,7 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 		}
 
 		// Check if service is already running
-		if isServiceRunning(serviceName, runningServices) {
+		if isServiceRunning(serviceName, runningServices) || swapRunning(serviceName, service, filePath, verbose) {
 			continue
 		}
 
@@ -572,7 +630,7 @@ func reconcileStoppedContainers(filePath string, verbose bool, envFilePath strin
 		}
 
 		// Check if service is running
-		if isServiceRunning(serviceName, runningServices) {
+		if isServiceRunning(serviceName, runningServices) || swapRunning(serviceName, service, filePath, verbose) {
 			continue
 		}
 
