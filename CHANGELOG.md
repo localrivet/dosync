@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v0.4.0] - 2026-12-20
 
 ### Added
 - **Swap** (off unless you ask for it): with the label `dosync.swap=true` the new version starts beside the old one, and the old one stops once the new one is healthy. See `docs/swap.md`.
