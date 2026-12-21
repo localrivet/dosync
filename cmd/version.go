@@ -6,7 +6,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var Version = "v0.1.29"
+// Version is set at build time with -ldflags "-X dosync/cmd.Version=..."; this is the fallback.
+var Version = "v0.4.0"
 
 // versionCmd represents the version command
 var versionCmd = &cobra.Command{

@@ -10,8 +10,9 @@ RUN go mod download
 # Copy source code
 COPY . .
 
+ARG VERSION=v0.4.0
 ENV CGO_ENABLED=0
-RUN go build -ldflags="-s -w" -trimpath -o dosync .
+RUN go build -ldflags="-s -w -X dosync/cmd.Version=${VERSION}" -trimpath -o dosync .
 # Optionally, run 'upx --best --lzma dosync' here for further compression
 
 # Create final minimal image

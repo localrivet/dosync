@@ -18,7 +18,7 @@ GOARCH ?= $(shell go env GOARCH)
 
 # Binary and versioning
 BINARY_NAME=dosync
-LDFLAGS=-ldflags "-X main.Version=${VERSION} -s -w" -trimpath
+LDFLAGS=-ldflags "-X dosync/cmd.Version=${VERSION} -s -w" -trimpath
 BUILD_DIR=release
 
 # Docker Hub parameters
