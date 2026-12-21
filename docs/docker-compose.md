@@ -13,7 +13,7 @@ To allow DOSync to control Docker, mount the Docker socket in your Compose file:
 ```yaml
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -68,7 +68,7 @@ DOSync supports setting all `sync` command flags and config/env file paths via e
 ```yaml
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     container_name: dosync
     restart: unless-stopped
     volumes:

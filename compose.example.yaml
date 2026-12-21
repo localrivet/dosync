@@ -39,7 +39,7 @@ services:
   # This container will check for updates to other services and update the docker-compose file
   dosync:
     container_name: dosync
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     # Or build from local source:
     # build: .
     restart: unless-stopped

@@ -75,7 +75,7 @@ Ensure your `compose.prod.yaml` has the correct DOSync configuration:
 ```yaml
   # DOSync for automatic deployments
   dosync:
-    image: localrivet/dosync:v0.1.7
+    image: ghcr.io/localrivet/dosync:v0.1.7
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -314,7 +314,7 @@ docker compose -f compose.prod.yaml logs -f dosync app
 
 If issues persist:
 
-1. **Check DOSync version**: Ensure you're using `localrivet/dosync:v0.1.7` or later
+1. **Check DOSync version**: Ensure you're using `ghcr.io/localrivet/dosync:v0.1.7` or later
 2. **Verify network connectivity**: Ensure the server can reach GitHub and Docker Hub
 3. **Check file permissions**: Ensure DOSync can read configuration files
 4. **Review GitHub token permissions**: Token needs `read:packages` for GHCR access

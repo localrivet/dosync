@@ -109,7 +109,7 @@ DOSYNC_SERVICE=$(
     cat <<-EOF
 
   dosync:
-    image: rnd/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

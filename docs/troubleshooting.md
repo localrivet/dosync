@@ -14,7 +14,7 @@
 
 ```yaml
 dosync:
-  image: localrivet/dosync:latest
+  image: ghcr.io/localrivet/dosync:latest
   command: sync -f /app/compose.yaml  # <-- Add this line
   volumes:
     - ./compose.yaml:/app/compose.yaml:ro  # Your actual mount
@@ -26,7 +26,7 @@ dosync:
 
 ```yaml
 dosync:
-  image: localrivet/dosync:latest
+  image: ghcr.io/localrivet/dosync:latest
   volumes:
     - ./compose.yaml:/app/docker-compose.yml:ro  # Mount to default path
     - ./dosync.yaml:/app/dosync.yaml:ro
@@ -45,7 +45,7 @@ dosync:
 
 ```yaml
 dosync:
-  image: localrivet/dosync:v0.2.4  # Or :latest
+  image: ghcr.io/localrivet/dosync:v0.2.4  # Or :latest
 ```
 
 ---
@@ -60,7 +60,7 @@ dosync:
 
 ```yaml
 dosync:
-  image: localrivet/dosync:v0.2.4  # Or :latest
+  image: ghcr.io/localrivet/dosync:v0.2.4  # Or :latest
 ```
 
 ---
@@ -75,7 +75,7 @@ dosync:
 
 ```yaml
 dosync:
-  image: localrivet/dosync:v0.2.4  # Or :latest
+  image: ghcr.io/localrivet/dosync:v0.2.4  # Or :latest
 ```
 
 ---
@@ -90,7 +90,7 @@ dosync:
 
 ```yaml
 dosync:
-  image: localrivet/dosync:latest
+  image: ghcr.io/localrivet/dosync:latest
   volumes:
     - /root/.docker/config.json:/root/.docker/config.json:ro  # Add this
     - /var/run/docker.sock:/var/run/docker.sock
@@ -254,7 +254,7 @@ docker inspect service_name --format='{{.State.Health.Status}}'
 | v0.2.3 | Fixed custom container names | - |
 | v0.2.4+ | Fixed continuous operation | **Recommended** |
 
-Always use the latest version: `localrivet/dosync:latest`
+Always use the latest version: `ghcr.io/localrivet/dosync:latest`
 
 ---
 

@@ -15,6 +15,7 @@
 - A service is no longer restarted on every check when its image tag was removed while it runs.
 
 ### Before you upgrade
+- **The image has moved to GitHub's registry: `ghcr.io/localrivet/dosync`.** Change `image: localrivet/dosync:...` to `image: ghcr.io/localrivet/dosync:v0.4.0` (or `:latest`). The Docker Hub image `localrivet/dosync` stays at v0.3.28 and gets no new versions.
 - **Docker 24 or older**: the released image's Docker tools could not talk to these versions, so two documented steps never ran and now do. A service that is in the compose file but stopped is started again, and unused images are deleted after an update. Set `skip: true` for a service that must stay stopped. With `SYNC_ROLLING_UPDATE=true`, updates that were held back arrive at once.
 - Give the compose file a top-level `name:`, and use absolute paths for folders. DOSync runs Compose from inside its container, where `./data` is another folder than on the host.
 - A hand edit to the compose file (other than the image tag) no longer reaches a running container by accident through the bug fixed above. Run `docker compose up -d` yourself, as before for services with a `container_name`.

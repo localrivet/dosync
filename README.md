@@ -7,7 +7,7 @@
   <a href="https://goreportcard.com/report/github.com/localrivet/dosync"><img src="https://goreportcard.com/badge/github.com/localrivet/dosync" alt="Go Report Card"></a>
   <a href="https://github.com/localrivet/dosync/blob/main/LICENSE"><img src="https://img.shields.io/github/license/localrivet/dosync" alt="License"></a>
   <a href="https://github.com/localrivet/dosync/stargazers"><img src="https://img.shields.io/github/stars/localrivet/dosync" alt="GitHub Stars"></a>
-  <a href="https://hub.docker.com/r/localrivet/dosync"><img src="https://img.shields.io/docker/pulls/localrivet/dosync" alt="Docker Pulls"></a>
+  <a href="https://github.com/localrivet/dosync/pkgs/container/dosync"><img src="https://img.shields.io/badge/image-ghcr.io%2Flocalrivet%2Fdosync-blue" alt="Image on GitHub Container Registry"></a>
   <a href="https://github.com/localrivet/dosync/issues"><img src="https://img.shields.io/github/issues/localrivet/dosync" alt="GitHub Issues"></a>
 </p>
 
@@ -102,6 +102,8 @@ Server 1         Server 2         Server 3
 
 ## Installation
 
+> **The image now lives on GitHub's registry: `ghcr.io/localrivet/dosync`.** From v0.4.0 on, new versions are published only there. If your compose file says `image: localrivet/dosync:...` (Docker Hub, which stays at v0.3.28), change it to `ghcr.io/localrivet/dosync:latest` or a version such as `ghcr.io/localrivet/dosync:v0.4.0`. Read the "Before you upgrade" notes in `CHANGELOG.md` first.
+
 ### Option 1: Docker Compose (Recommended)
 
 The easiest way to use DOSync is to include it in your Docker Compose file. This way, it runs as a container alongside your other services and can update them when new images are available.
@@ -144,7 +146,7 @@ services:
 
   # Self-updating DOSync service
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       # Mount the Docker socket to allow controlling the Docker daemon
@@ -501,7 +503,7 @@ DOSync supports setting all `sync` command flags and config/env file paths via e
 ```yaml
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     container_name: dosync
     restart: unless-stopped
     volumes:
@@ -647,7 +649,7 @@ version: '3.8'
 
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

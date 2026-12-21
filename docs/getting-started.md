@@ -29,7 +29,7 @@ Here is a minimal example to run DOSync as a service:
 ```yaml
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

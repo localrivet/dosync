@@ -112,7 +112,7 @@ When using DOSync in Docker containers, you can now use environment variables in
 # docker-compose.yml
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     environment:
       - GITHUB_TOKEN=${GITHUB_PAT}
       - CHECK_INTERVAL=2m

@@ -107,7 +107,7 @@ version: '3.8'
 
 services:
   dosync:
-    image: localrivet/dosync:latest
+    image: ghcr.io/localrivet/dosync:latest
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

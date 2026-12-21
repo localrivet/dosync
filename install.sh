@@ -238,7 +238,7 @@ else
 
 ${INDENT}# Self-updating DOSync service
 ${INDENT}dosync:
-${INDENT}  image: localrivet/dosync:latest
+${INDENT}  image: ghcr.io/localrivet/dosync:latest
 ${INDENT}  restart: unless-stopped
 ${INDENT}  volumes:
 ${INDENT}    - /var/run/docker.sock:/var/run/docker.sock

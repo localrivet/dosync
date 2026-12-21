@@ -23,7 +23,7 @@ BUILD_DIR=release
 
 # Docker Hub parameters
 DOCKER=docker
-IMAGE_NAME=localrivet/dosync
+IMAGE_NAME=ghcr.io/localrivet/dosync
 TAG ?= latest
 
 export CGO_ENABLED=0
