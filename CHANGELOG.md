@@ -18,7 +18,7 @@
 - **Docker 24 or older**: the released image's Docker tools could not talk to these versions, so two documented steps never ran and now do. A service that is in the compose file but stopped is started again, and unused images are deleted after an update. Set `skip: true` for a service that must stay stopped. With `SYNC_ROLLING_UPDATE=true`, updates that were held back arrive at once.
 - Give the compose file a top-level `name:`, and use absolute paths for folders. DOSync runs Compose from inside its container, where `./data` is another folder than on the host.
 - A hand edit to the compose file (other than the image tag) no longer reaches a running container by accident through the bug fixed above. Run `docker compose up -d` yourself, as before for services with a `container_name`.
-- `dosync.skip` labels had no effect in v0.3.28. `dosync.skip=true` now stops updates, and `dosync.skip=false` wins over `skip: true` in `dosync.yaml`.
+- `dosync.skip` labels had no effect in v0.3.28. `dosync.skip=true` now stops updates (also in rolling mode, and DOSync no longer starts or restarts such a stopped service), and `dosync.skip=false` wins over `skip: true` in `dosync.yaml`. Accepted values: `true`/`yes`/`on`/`1` skip; `false`/`no`/`off`/`0` mean update even if `dosync.yaml` says skip; any other value is ignored with a warning.
 - `DOCKER_AUTH_CONFIG`, if set for DOSync, is now used before `config.json`.
 - A registry mirror that rewrites answers must keep `https` and the registry's own host name in them.
 - Building from source needs Go 1.26, and macOS 13 on a Mac.

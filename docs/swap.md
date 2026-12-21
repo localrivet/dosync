@@ -58,7 +58,9 @@ shop.example {
 - **Every `env_file` in the compose file mounted into DOSync's container** at the same path, also those of other services.
 
 - **A `container_name` like `shop_proxy` for the other services**, or `skip: true` for them in `dosync.yaml`. As always,
-  DOSync takes a service for missing, and starts it, if no container is called `proxy` or `..._proxy`.
+  DOSync takes a service for missing, and starts it, if no container is called `proxy` or `..._proxy`. The label
+  `dosync.skip` accepts `true`/`yes`/`on`/`1` to skip; `false`/`no`/`off`/`0` mean update even if `dosync.yaml` says skip;
+  any other value is ignored with a warning.
 
 - **The same Compose version for commands you type.** If the host has another version of Docker Compose than DOSync's
   container, `docker compose up -d` can recreate containers though nothing changed. This is so without the swap, too.

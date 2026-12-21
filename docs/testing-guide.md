@@ -198,7 +198,7 @@ Files to test:
 **Expected**: Rollback completes in ~15 seconds
 
 ### Scenario 4: Blue-Green Deployment
-**Purpose**: Verify zero-downtime blue-green deployment.
+**Purpose**: Verify zero-downtime blue-green deployment (traffic goes through a load balancer or proxy).
 
 **Steps**:
 1. Start blue replica (running)
@@ -313,7 +313,7 @@ When automated tests aren't sufficient, perform manual validation:
 ### ✅ Pre-Release Manual Tests
 - [ ] Deploy to staging environment
 - [ ] Trigger rolling update with real Docker containers
-- [ ] Verify zero downtime during update
+- [ ] Verify zero downtime during update (only with `dosync.swap` or replicas behind a load balancer; otherwise expect a few seconds' interruption)
 - [ ] Intentionally deploy broken image
 - [ ] Verify rollback restores service
 - [ ] Check verbose logging shows detailed errors

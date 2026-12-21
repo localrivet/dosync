@@ -302,9 +302,12 @@ var handleRollingUpdate = func(cfg *RollingUpdateConfig, filePath string, envFil
 	for serviceName, service := range compose.Services {
 		fmt.Printf("[Rolling Update] Checking service: %s\n", serviceName)
 
-		// Check if service should be skipped (configured in dosync.yaml)
-		if serviceConfig, exists := appCfg.Services[serviceName]; exists && serviceConfig.Skip {
-			fmt.Printf("[Rolling Update] Skipping service %s as configured in dosync.yaml\n", serviceName)
+		// Check if service should be skipped: a dosync.skip label wins, otherwise dosync.yaml decides
+		if service.Labels.HasUnreadableSkipLabel() {
+			fmt.Printf("[Rolling Update] WARNING: service %s has dosync.skip=%q, which means neither yes nor no; it is ignored and dosync.yaml decides\n", serviceName, service.Labels["dosync.skip"])
+		}
+		if service.Labels.Skipped(syncer.ConfigSkip(appCfg, serviceName)) {
+			fmt.Printf("[Rolling Update] Skipping service %s (dosync.skip label or dosync.yaml)\n", serviceName)
 			continue
 		}
 

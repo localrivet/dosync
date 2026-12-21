@@ -4,7 +4,7 @@ This guide helps resolve common DOSync deployment issues encountered in producti
 
 ## Overview
 
-DOSync is a zero-downtime deployment tool that monitors container registries and automatically updates your Docker services when new images are available. This guide addresses common configuration and deployment issues.
+DOSync is a deployment tool that monitors container registries and automatically updates your Docker services when new images are available. An ordinary update restarts the service for a few seconds; the `dosync.swap` label (see [swap](swap.md)) or replicas behind a load balancer avoid that. This guide addresses common configuration and deployment issues.
 
 ## Current Status Analysis
 
@@ -14,7 +14,7 @@ Based on your server logs, DOSync v0.1.7 is running successfully with the follow
 - DOSync container is running and monitoring services
 - Configuration is loaded correctly (`VERBOSE=true`, `CHECK_INTERVAL=2m`)
 - Application containers are healthy and responding
-- Zero-downtime updates are being detected and attempted
+- Updates are being detected and attempted
 
 ❌ **Issues Identified:**
 1. **Docker Compose Command Error** - DOSync is using incorrect command syntax
@@ -73,7 +73,7 @@ dashboard:
 Ensure your `compose.prod.yaml` has the correct DOSync configuration:
 
 ```yaml
-  # DOSync for zero-downtime deployments
+  # DOSync for automatic deployments
   dosync:
     image: localrivet/dosync:v0.1.7
     restart: unless-stopped

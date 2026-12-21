@@ -687,15 +687,20 @@ func TestServiceLabels_ShouldSkip(t *testing.T) {
 			expected: false,
 		},
 		{
-			name:     "dosync.skip=yes (not supported)",
+			name:     "dosync.skip=yes",
 			labels:   ServiceLabels{"dosync.skip": "yes"},
-			expected: false,
+			expected: true,
 		},
 		{
-			name:     "dosync.skip with mixed case (not supported)",
+			name:     "dosync.skip with mixed case",
 			labels:   ServiceLabels{"dosync.skip": "True"},
-			expected: false,
+			expected: true,
 		},
+		{name: "dosync.skip=1", labels: ServiceLabels{"dosync.skip": "1"}, expected: true},
+		{name: "dosync.skip=on", labels: ServiceLabels{"dosync.skip": " ON "}, expected: true},
+		{name: "dosync.skip single quotes", labels: ServiceLabels{"dosync.skip": "'true'"}, expected: true},
+		{name: "dosync.skip=no", labels: ServiceLabels{"dosync.skip": "no"}, expected: false},
+		{name: "dosync.skip unreadable", labels: ServiceLabels{"dosync.skip": "maybe"}, expected: false},
 	}
 
 	for _, tt := range tests {
@@ -738,10 +743,13 @@ func TestServiceLabels_HasSkipLabel(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "dosync.skip empty string has label",
+			name:     "dosync.skip empty string does not count",
 			labels:   ServiceLabels{"dosync.skip": ""},
-			expected: true,
+			expected: false,
 		},
+		{name: "dosync.skip=no counts", labels: ServiceLabels{"dosync.skip": "no"}, expected: true},
+		{name: "dosync.skip=yes counts", labels: ServiceLabels{"dosync.skip": "yes"}, expected: true},
+		{name: "unreadable value does not count", labels: ServiceLabels{"dosync.skip": "maybe"}, expected: false},
 	}
 
 	for _, tt := range tests {
@@ -750,6 +758,14 @@ func TestServiceLabels_HasSkipLabel(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestServiceLabels_HasUnreadableSkipLabel(t *testing.T) {
+	assert.False(t, ServiceLabels(nil).HasUnreadableSkipLabel())
+	assert.False(t, ServiceLabels{"dosync.skip": "true"}.HasUnreadableSkipLabel())
+	assert.False(t, ServiceLabels{"dosync.skip": "No"}.HasUnreadableSkipLabel())
+	assert.True(t, ServiceLabels{"dosync.skip": "maybe"}.HasUnreadableSkipLabel())
+	assert.True(t, ServiceLabels{"dosync.skip": ""}.HasUnreadableSkipLabel())
 }
 
 func TestServiceLabels_UnmarshalYAML(t *testing.T) {
@@ -840,4 +856,22 @@ services:
 
 	// Should not panic or crash - web and db should be skipped via label
 	checkAndUpdateServices(tmpFile.Name(), true, "")
+}
+
+func TestServiceLabels_Skipped(t *testing.T) {
+	assert.False(t, ServiceLabels(nil).Skipped(false))
+	assert.True(t, ServiceLabels(nil).Skipped(true))
+	assert.True(t, ServiceLabels{"dosync.skip": "yes"}.Skipped(false))
+	assert.False(t, ServiceLabels{"dosync.skip": "false"}.Skipped(true))
+	// An unclear value never overrides dosync.yaml.
+	assert.True(t, ServiceLabels{"dosync.skip": "maybe"}.Skipped(true))
+	assert.False(t, ServiceLabels{"dosync.skip": ""}.Skipped(false))
+}
+
+func TestConfigSkip(t *testing.T) {
+	assert.False(t, ConfigSkip(nil, "db"))
+	assert.False(t, ConfigSkip(&config.Config{}, "db"))
+	assert.False(t, ConfigSkip(&config.Config{Services: map[string]*config.ServiceConfig{"db": nil}}, "db"))
+	assert.True(t, ConfigSkip(&config.Config{Services: map[string]*config.ServiceConfig{"db": {Skip: true}}}, "db"))
+	assert.False(t, ConfigSkip(&config.Config{Services: map[string]*config.ServiceConfig{"db": {Skip: true}}}, "app"))
 }

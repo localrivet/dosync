@@ -10,7 +10,7 @@ When working with Docker Compose environments, you often need to run multiple in
 
 - **Reliability**: If one container crashes, others can still handle requests
 - **Scalability**: Handling more traffic by adding more instances
-- **Blue-Green Deployments**: Running old and new versions side-by-side for zero-downtime updates
+- **Blue-Green Deployments**: Running old and new versions side-by-side for zero-downtime updates (behind a load balancer or proxy)
 
 Docker Compose offers multiple ways to create these replicas:
 

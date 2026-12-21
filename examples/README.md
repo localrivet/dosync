@@ -11,7 +11,7 @@ The `replica_detection.go` example demonstrates how to use the `replica` package
 In real-world Docker deployments, you often run multiple copies of the same service:
 
 - Multiple web servers for load balancing
-- Blue-green deployments for zero-downtime updates
+- Blue-green deployments for zero-downtime updates (behind a load balancer or proxy)
 - Scaled database instances for high availability
 
 This creates a challenge: **How do you know which containers belong together as replicas of the same service?**

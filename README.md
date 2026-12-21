@@ -13,14 +13,16 @@
 
 # DOSync
 
-**DOSync** is a production-grade Docker Compose orchestration tool that automates deployments across single servers or multi-server fleets. It synchronizes services with container registries, performs zero-downtime rolling updates, and provides automatic rollback on failures.
+**DOSync** is a production-grade Docker Compose orchestration tool that automates deployments across single servers or multi-server fleets. It synchronizes services with container registries, performs rolling updates, and provides automatic rollback on failures.
+
+An ordinary update restarts the service, so it is briefly unavailable (a few seconds per update). For no interruption, add the label `dosync.swap=true` (see [docs/swap.md](docs/swap.md)), or run several replicas behind a load balancer.
 
 **Perfect for teams that choose Docker Compose over Kubernetes for operational simplicity.**
 
 ## Features
 
 ### Production-Grade Deployments
-- **Zero-downtime rolling updates** with health checks and automatic rollback
+- **Rolling updates** with health checks and automatic rollback (zero downtime with `dosync.swap` or with replicas behind a load balancer; otherwise a few seconds per update)
 - **Multi-server support** - run independent DOSync instances behind a load balancer
 - **Intelligent replica detection** for scale-based and name-based replicas
 - **Service dependency management** - updates services in the correct order
@@ -70,7 +72,7 @@ Server 1         Server 2         Server 3
 ```
 
 **What you get:**
-- ✅ Zero-downtime deployments across your entire fleet
+- ✅ Zero-downtime deployments across your entire fleet (with several replicas per server behind the load balancer)
 - ✅ Automatic rollback if deployments fail
 - ✅ Each server is independent (no single point of failure)
 - ✅ Standard Docker Compose (no new YAML to learn)
@@ -575,7 +577,7 @@ DOSync's replica detection automatically identifies all replicas of your service
 - Consistent updates across all replicas of a service
 - Proper handling of blue-green deployments
 - Support for both Docker Compose scaling and custom naming patterns
-- Zero-downtime rolling updates
+- Rolling updates one replica at a time (zero downtime when the replicas sit behind a load balancer)
 
 ### Scale-Based Replicas
 
@@ -708,7 +710,7 @@ providers:
 4. **Load balancer monitors health checks**:
    - Routes traffic only to healthy containers
    - Automatically removes unhealthy containers from rotation
-5. **Result**: Zero-downtime deployment across entire fleet
+5. **Result**: Zero-downtime deployment across entire fleet, because the load balancer always has healthy replicas to send traffic to
 
 ### Benefits of Multi-Server DOSync
 

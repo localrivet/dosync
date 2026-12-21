@@ -111,7 +111,7 @@ services:
     healthCheck: http  
     healthEndpoint: /api/health
     delay: 45s
-    maxUnavailable: 0    # Zero-downtime deployments
+    maxUnavailable: 0    # Not read by DOSync yet (only skip is). No downtime needs dosync.swap=true or several replicas behind a load balancer
 
   database:
     skip: true           # Don't update database images 

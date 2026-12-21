@@ -82,7 +82,7 @@ When a new image is pushed:
 
 ### 4. Load Balancer Health Checks
 
-The load balancer ensures zero downtime:
+With several replicas behind it, the load balancer avoids downtime:
 - Monitors health checks for all containers
 - Removes unhealthy containers from rotation
 - Adds containers back when they become healthy
@@ -290,7 +290,7 @@ docker push ghcr.io/yourorg/app:v1.1.0
 #    - Detects new version (within 2 minutes)
 #    - Updates docker-compose.yml
 #    - Performs rolling update (one replica at a time per server)
-#    - Health checks ensure zero downtime
+#    - Health checks keep traffic on healthy replicas (no downtime with several replicas behind the load balancer)
 #    - Rollback automatically if health checks fail
 
 # 3. Monitor deployment across fleet

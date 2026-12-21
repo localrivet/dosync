@@ -129,22 +129,64 @@ func (s *ServiceLabels) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-// ShouldSkip returns true if the service has dosync.skip=true label
-func (s ServiceLabels) ShouldSkip() bool {
+// skipLabel reads the dosync.skip label. set is true only for a value that clearly means yes
+// (true, yes, on, 1) or clearly means no (false, no, off, 0), in any case and with or without quotes.
+// Any other value is treated as if the label were not there, so it never overrides dosync.yaml.
+func (s ServiceLabels) skipLabel() (skip bool, set bool) {
 	if s == nil {
-		return false
+		return false, false
 	}
 	val, exists := s["dosync.skip"]
-	return exists && (val == "true" || val == "\"true\"")
+	if !exists {
+		return false, false
+	}
+	switch strings.ToLower(strings.Trim(strings.TrimSpace(val), "\"'")) {
+	case "true", "yes", "on", "1":
+		return true, true
+	case "false", "no", "off", "0":
+		return false, true
+	}
+	return false, false
 }
 
-// HasSkipLabel returns true if the dosync.skip label is explicitly set (to any value)
+// ShouldSkip returns true if the dosync.skip label says yes (true, yes, on or 1).
+func (s ServiceLabels) ShouldSkip() bool {
+	skip, _ := s.skipLabel()
+	return skip
+}
+
+// HasSkipLabel returns true if the dosync.skip label is set to a value DOSync understands.
+// A label with any other value does not count, so it cannot override dosync.yaml.
 func (s ServiceLabels) HasSkipLabel() bool {
+	_, set := s.skipLabel()
+	return set
+}
+
+// HasUnreadableSkipLabel returns true if dosync.skip is present but its value means neither yes nor no.
+func (s ServiceLabels) HasUnreadableSkipLabel() bool {
 	if s == nil {
 		return false
 	}
 	_, exists := s["dosync.skip"]
-	return exists
+	return exists && !s.HasSkipLabel()
+}
+
+// Skipped decides whether DOSync leaves a service alone. A dosync.skip label with a value DOSync
+// understands wins; otherwise skip in dosync.yaml decides. Every place that acts on a service uses this.
+func (s ServiceLabels) Skipped(configSkip bool) bool {
+	if skip, set := s.skipLabel(); set {
+		return skip
+	}
+	return configSkip
+}
+
+// ConfigSkip reports whether dosync.yaml sets skip: true for the service.
+func ConfigSkip(cfg *config.Config, serviceName string) bool {
+	if cfg == nil || cfg.Services == nil {
+		return false
+	}
+	sc, ok := cfg.Services[serviceName]
+	return ok && sc != nil && sc.Skip
 }
 
 // ShouldSwap returns true if the service has the label dosync.swap=true
@@ -250,14 +292,17 @@ func checkAndUpdateServices(filePath string, verbose bool, envFilePath string) {
 		// 1. If label dosync.skip=true → skip
 		// 2. If label dosync.skip=false → do NOT skip (even if dosync.yaml says skip)
 		// 3. If no label → fall back to dosync.yaml config
+		if service.Labels.HasUnreadableSkipLabel() {
+			logVerbose(verbose, fmt.Sprintf("WARNING: service %s has dosync.skip=%q, which means neither yes nor no; it is ignored and dosync.yaml decides", serviceName, service.Labels["dosync.skip"]), true)
+		}
 		if service.Labels.HasSkipLabel() {
 			// Label is explicitly set - it overrides dosync.yaml
 			if service.Labels.ShouldSkip() {
-				logVerbose(verbose, fmt.Sprintf("SKIPPING service %s via label (dosync.skip=true)", serviceName))
+				logVerbose(verbose, fmt.Sprintf("SKIPPING service %s via label (dosync.skip=%s)", serviceName, service.Labels["dosync.skip"]))
 				continue
 			}
 			// Label explicitly set to false - continue processing even if dosync.yaml says skip
-			logVerbose(verbose, fmt.Sprintf("Service %s: label dosync.skip=false overrides any config", serviceName))
+			logVerbose(verbose, fmt.Sprintf("Service %s: label dosync.skip=%s overrides any config", serviceName, service.Labels["dosync.skip"]))
 		} else {
 			// No label - fall back to dosync.yaml config
 			if cfg != nil && cfg.Services != nil {
@@ -494,10 +539,8 @@ func startNewServices(filePath string, verbose bool, envFilePath string) {
 		}
 
 		// Check if service should be skipped
-		if cfg != nil && cfg.Services != nil {
-			if serviceConfig, exists := cfg.Services[serviceName]; exists && serviceConfig.Skip {
-				continue
-			}
+		if service.Labels.Skipped(ConfigSkip(cfg, serviceName)) {
+			continue
 		}
 
 		// Check if service is already running
@@ -695,10 +738,8 @@ func reconcileStoppedContainers(filePath string, verbose bool, envFilePath strin
 		}
 
 		// Skip services configured to be skipped
-		if cfg != nil && cfg.Services != nil {
-			if serviceConfig, exists := cfg.Services[serviceName]; exists && serviceConfig.Skip {
-				continue
-			}
+		if service.Labels.Skipped(ConfigSkip(cfg, serviceName)) {
+			continue
 		}
 
 		// Check if service is running

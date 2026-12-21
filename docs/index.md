@@ -21,7 +21,7 @@ For a quick start, see [Getting Started](getting-started.md).
 
 ## What is DOSync.io?
 
-**[DOSync.io](https://dosync.io)** (pronounced "doo-sink-eeo") is an open-source automation tool—available at [DOSync.io](https://dosync.io)—designed to keep your Docker Compose services always running the latest container images from any registry. It was built to solve the pain of manual image updates, reduce deployment risk, and bring true zero-downtime updates to modern containerized environments.
+**[DOSync.io](https://dosync.io)** (pronounced "doo-sink-eeo") is an open-source automation tool—available at [DOSync.io](https://dosync.io)—designed to keep your Docker Compose services always running the latest container images from any registry. It was built to solve the pain of manual image updates, reduce deployment risk, and make updates safe and short: an ordinary update restarts the service for a few seconds, and the `dosync.swap` label or replicas behind a load balancer give zero downtime.
 
 The short name for the project is **DOSync**.
 
@@ -40,7 +40,7 @@ DOSync was created to address these challenges with a single, robust, and extens
 
 - **Automates image updates** for all services in your Docker Compose stack, polling any supported registry for new tags and applying updates safely.
 - **Supports all major registries** (Docker Hub, AWS ECR, DigitalOcean, GCR, GHCR, ACR, Quay, Harbor, and custom/private registries) with unified configuration.
-- **Enables zero-downtime deployments** by detecting and updating service replicas intelligently, supporting both scale-based and name-based patterns (including blue-green and canary releases).
+- **Enables zero-downtime deployments** with the `dosync.swap` label (see [swap](swap.md)) or with replicas behind a load balancer, by detecting and updating service replicas intelligently, supporting both scale-based and name-based patterns (including blue-green and canary releases).
 - **Centralizes configuration** in a single `dosync.yaml` file, making it easy to manage credentials, image policies, backup strategies, and API endpoints.
 - **Provides observability and control** with built-in Metrics and Admin APIs for monitoring, health checks, and manual sync triggers.
 - **Integrates seamlessly** with Docker Compose, systemd, and CI/CD pipelines, and can run as a container or standalone binary.
